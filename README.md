@@ -56,24 +56,25 @@ flowchart LR
 
 ## Features
 
-- Real-time filesystem watching (create/modify/delete/rename/move)
-- Streaming, bounded-memory chunking with SHA-256 content hashing
-- Delta synchronization: only changed chunks are transferred
-- Peer discovery over mDNS (zeroconf)
-- TCP transfers with AEAD-encrypted binary wire protocol
-- X25519 key exchange, AES-256-GCM and ChaCha20-Poly1305 ciphers
-- Trust-on-first-use peer authentication with Ed25519 identities
-- Conflict detection with version vectors and pluggable merge strategies
-- SQLite-backed metadata store (files, chunks, version history)
-- Synchronization orchestrator with a state machine and lifecycle control
-- Version-aware sync direction (PUSH / PULL / CONFLICT / NOOP)
-- Autonomous push receiver: incoming pushed files are reconstructed on
-  their own, with no manual step on the receiving side
-- CLI (`securesync` init / config / peers / sync / pull / daemon / trust)
-- YAML configuration with production bootstrap and signal handling
-- 732 tests, 95% coverage, property-based tests for the decoders and the
-  chunk engine, and a dedicated security test suite (path traversal,
-  replay, handshake impersonation)
+- Filesystem watching (create/modify/delete/rename/move) with debouncing,
+  via watchdog behind a domain port
+- Streaming chunking with SHA-256 content addressing, so only the chunks
+  that changed since the last baseline cross the network
+- Peer discovery over mDNS
+- A binary wire protocol (32-byte header, MessagePack payload) over
+  asyncio TCP, encrypted with AES-256-GCM or ChaCha20-Poly1305
+- An X25519 handshake with transcript binding and per-direction session
+  keys; peers pin each other's Ed25519 identity on first use
+- Version vectors for conflict detection, with pluggable merge strategies
+  (last-writer-wins today)
+- SQLite for metadata: files, chunks, version history
+- A push receiver that reconstructs incoming files without any manual
+  step on the receiving side
+- A `securesync` CLI (init / config / peers / sync / pull / daemon / trust)
+  and YAML configuration with graceful shutdown
+- 732 tests at 95% line coverage, property-based tests for the decoders
+  and the chunk engine, and a security suite covering path traversal,
+  replay, and handshake impersonation
 
 ## Installation
 
@@ -151,19 +152,17 @@ The main sections are `storage` (sync directory, database path, chunk size),
 
 ## Documentation
 
-| Doc | Covers |
-|---|---|
-| [docs/architecture.md](docs/architecture.md) | Layers, design patterns, technology decisions, diagrams |
-| [docs/networking.md](docs/networking.md) | Peer discovery, topology, connection lifecycle |
-| [docs/protocol.md](docs/protocol.md) | Wire protocol: header layout, packet types, handshake |
-| [docs/security.md](docs/security.md) | Cryptographic design and threat model |
-| [docs/performance.md](docs/performance.md) | Benchmark methodology and metrics |
-| [docs/development.md](docs/development.md) | Local dev setup, testing conventions |
-| [docs/deployment.md](docs/deployment.md) | Docker, docker-compose, systemd, ports |
-| [docs/configuration.md](docs/configuration.md) | YAML schema, environment variables |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | Common issues and diagnostics |
-| [docs/adr/](docs/adr/) | Architecture Decision Records |
-| [CHANGELOG.md](CHANGELOG.md) | Changes per release |
+- [docs/architecture.md](docs/architecture.md) — the layers, the ports, and why they are split that way
+- [docs/protocol.md](docs/protocol.md) — header layout, packet types, handshake v3
+- [docs/security.md](docs/security.md) — threat model, crypto choices, known gaps
+- [docs/networking.md](docs/networking.md) — discovery, topology, connection lifecycle
+- [docs/performance.md](docs/performance.md) — recorded benchmarks and methodology
+- [docs/configuration.md](docs/configuration.md) — every config key the loader parses
+- [docs/deployment.md](docs/deployment.md) — Docker, docker-compose, systemd
+- [docs/troubleshooting.md](docs/troubleshooting.md) — symptoms and fixes
+- [docs/development.md](docs/development.md) — local setup, testing conventions
+- [docs/adr/](docs/adr/) — all 27 architecture decision records
+- [CHANGELOG.md](CHANGELOG.md) — what changed in each release
 
 ## Benchmarks
 
@@ -195,8 +194,8 @@ next, and what is deliberately out of scope.
 
 If you need a production sync tool today, use Syncthing. It is mature,
 battle-tested, and does far more than this project. SecureSync is a
-smaller tool built to explore how far a from-scratch, cleanly-architected
-P2P sync engine can go.
+smaller tool built to find out how far a from-scratch P2P sync engine
+can go.
 
 **Is the cryptography audited?**
 

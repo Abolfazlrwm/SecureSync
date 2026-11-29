@@ -1,9 +1,7 @@
 site_name: SecureSync
 site_description: Encrypted peer-to-peer file synchronization engine
 site_author: Abolfazl Ranjbaran
-# Updated to the production deployment once Vercel assigns it; used to
-# generate canonical URLs and the sitemap.
-site_url: https://securesync.vercel.app
+site_url: https://securesync-zeta.vercel.app
 
 repo_url: https://github.com/Abolfazlrwm/SecureSync
 repo_name: Abolfazlrwm/SecureSync

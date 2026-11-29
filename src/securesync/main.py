@@ -22,6 +22,7 @@ from securesync.application.use_cases.transfer_chunks import (
     DownloadChunksUseCase,
     UploadChunksUseCase,
 )
+from securesync.domain.chunk import ChunkCollection
 from securesync.domain.conflict import VersionVector
 from securesync.domain.sync_direction import SyncDirectionResolver
 from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
@@ -170,6 +171,22 @@ async def bootstrap(
     # round trip, so a background loop has to actively drain arriving
     # chunks and reconstruct each file itself, rather than waiting for
     # something to ask for them by hash the way `request_chunks` does.
+    # The local chunk manifests peers request are the same store
+    # ComputeDeltaUseCase already reads baselines from (ADR-0010: this
+    # repository already is SecureSync's persistent manifest store).
+    chunking_strategy = FixedSizeChunkingStrategy(chunk_size=config.storage.chunk_size)
+    chunk_repository = FileChunkRepository(storage_dir=storage_dir / "chunks")
+
+    async def _build_manifest_from_disk(path: Path) -> ChunkCollection:
+        """Rebuild a completed file's manifest from its bytes on disk.
+
+        The receive path records this as the baseline, so the next push
+        to this device is a real delta against what it actually holds.
+        """
+        return await CalculateChunkHashesUseCase(
+            StreamingChunkReader(), SHA256HashProvider()
+        ).build_manifest(path, chunking_strategy, chunk_size=config.storage.chunk_size)
+
     receive_pushed_files_use_case = ReceivePushedFilesUseCase(
         transport,
         Path(config.storage.sync_directory),
@@ -179,13 +196,11 @@ async def bootstrap(
         # Verifies every arriving chunk against the digest the sender
         # declared before a single byte is written (ADR-0027).
         SHA256HashProvider(),
+        chunk_repository=chunk_repository,
+        manifest_builder=_build_manifest_from_disk,
     )
     receive_pushes_task = asyncio.create_task(receive_pushed_files_use_case.run_forever())
 
-    # The local chunk manifests peers request are the same store
-    # ComputeDeltaUseCase already reads baselines from (ADR-0010: this
-    # repository already is SecureSync's persistent manifest store).
-    chunk_repository = FileChunkRepository(storage_dir=storage_dir / "chunks")
     manifest_exchange = TcpManifestExchangeTransport(
         device_id,
         _LISTEN_HOST,
@@ -225,7 +240,6 @@ async def bootstrap(
         local_version_provider=_local_version,
         direction_resolver=SyncDirectionResolver(),
     )
-    chunking_strategy = FixedSizeChunkingStrategy(chunk_size=config.storage.chunk_size)
 
     orchestrator = SyncOrchestrator(
         metadata_repo=metadata_repo,

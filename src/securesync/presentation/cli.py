@@ -1,16 +1,17 @@
 """Command-line interface for SecureSync.
 
 Provides ``securesync <command>`` entry points for managing configuration,
-viewing peer status, and triggering sync operations. Built on Typer
-(type-hint driven, Click-compatible).
+viewing peer status, and moving files. Built on Typer (type-hint driven,
+Click-compatible).
 
 Usage:
-    securesync config            # Show current configuration
-    securesync peers             # List discovered peers
-    securesync sync [path...]    # Sync specified files (push)
-    securesync pull [path...]    # Pull specified files from a peer
-    securesync init              # Generate a new identity keypair
-    securesync trust <device>    # Reset trust for a peer device
+    securesync config                    # Show current configuration
+    securesync peers                     # List trusted peers
+    securesync sync FILES --peer H:P     # Push files to a peer now
+    securesync pull FILES --peer H:P     # Fetch files from a peer now
+    securesync daemon [--config PATH]    # Continuous discovery + syncing
+    securesync init [--storage-dir DIR]  # Generate a new identity
+    securesync trust <device>            # Reset trust for a peer device
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 import typer
@@ -83,30 +84,38 @@ def peers() -> None:
 
 @app.command()
 def sync(
-    # typer's documented pattern requires the Argument() call here, in
-    # default-argument position — it's how typer discovers the CLI spec.
     paths: list[str] = typer.Argument(  # noqa: B008
-        None, help="Files or directories to sync (default: entire sync root)"
+        ..., help="Files to push; must live inside your sync directory"
     ),
+    peer: str = typer.Option(
+        ...,
+        "--peer",
+        help="Where to push, as HOST:PORT (the peer's network.port)",
+    ),
+    config_path: str = typer.Option("config.yaml", "--config", "-c", help="Path to config file"),
 ) -> None:
-    """Push local files to all discovered peers."""
-    if not paths:
-        typer.echo("Syncing entire sync root...")
-        return
-    for p in paths:
-        typer.echo(f"  Would sync: {p}")
-    typer.echo("NOTE: Automatic sync requires the daemon to be running.")
-    typer.echo("Run: securesync daemon")
+    """Push files to a peer right now, without the daemon running.
+
+    The first sync with a new peer pins its identity into the shared
+    trust store (trust-on-first-use); every sync after that checks the
+    pinned key. Continuous, discovery-driven syncing is the daemon's
+    job — this is the explicit, when-you-say-so path.
+    """
+    _run_explicit(paths, peer, config_path, "push")
 
 
 @app.command()
 def pull(
-    paths: list[str] = typer.Argument(..., help="Files to pull from a peer"),  # noqa: B008
-    from_device: str = typer.Option(None, "--from", help="Specific peer device ID"),
+    paths: list[str] = typer.Argument(..., help="Files to pull; must live inside your sync directory"),  # noqa: B008,E501
+    peer: str = typer.Option(
+        ...,
+        "--peer",
+        help="Where to pull from, as HOST:PORT (the peer's network.port)",
+    ),
+    config_path: str = typer.Option("config.yaml", "--config", "-c", help="Path to config file"),
 ) -> None:
-    """Pull files from a peer."""
-    for p in paths:
-        typer.echo(f"  Would pull {p}" + (f" from {from_device}" if from_device else ""))
+    """Fetch files from a peer right now, without the daemon running."""
+    _run_explicit(paths, peer, config_path, "pull")
 
 
 @app.command()
@@ -150,6 +159,57 @@ def init(
     typer.echo(f"Identity generated and saved to: {resolved / 'identity.private'}")
     typer.echo(f"Config written to: {config_path}")
     typer.echo(f"Fingerprint: {keypair.public_key.hex()[:16]}")
+
+
+def _run_explicit(
+    paths: list[str], peer: str, config_path: str, direction: Literal["push", "pull"]
+) -> None:
+    """Shared body of `sync --peer` and `pull --peer`.
+
+    Keeps structlog chatter off stdout so the per-file result lines
+    stay the only thing a script sees there. The previous structlog
+    configuration is restored afterwards — this process may be a test
+    suite that configured logging its own way.
+    """
+
+    previous = structlog.get_config()
+    structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))
+    try:
+        _run_explicit_with_logging(paths, peer, config_path, direction)
+    finally:
+        structlog.configure(**previous)
+
+
+def _run_explicit_with_logging(
+    paths: list[str], peer: str, config_path: str, direction: Literal["push", "pull"]
+) -> None:
+    """Parse `--peer`, run the one-shot sync, and print per-file outcomes."""
+    from securesync.explicit_sync import ExplicitSyncError, run_sync
+
+    host, _, port_str = peer.rpartition(":")
+    if not host or not port_str.isdigit():
+        typer.echo("--peer must be HOST:PORT, for example --peer 192.168.1.20:22000", err=True)
+        raise typer.Exit(2)
+
+    try:
+        outcomes = run_sync(config_path, list(paths), host, int(port_str), direction=direction)
+    except ExplicitSyncError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1) from None
+
+    verb = "pushed to" if direction == "push" else "pulled from"
+    failed = False
+    for outcome in outcomes:
+        if outcome.error is not None:
+            failed = True
+            typer.echo(f"  {outcome.relative_path}: failed ({outcome.error})", err=True)
+        else:
+            typer.echo(
+                f"  {outcome.relative_path}: {verb} peer"
+                f" ({outcome.transferred_count} chunk(s) transferred)"
+            )
+    if failed:
+        raise typer.Exit(1)
 
 
 @app.command()

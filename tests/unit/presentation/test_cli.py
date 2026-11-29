@@ -104,38 +104,109 @@ class TestPeersCommand:
 
 
 class TestSyncCommand:
-    def test_no_paths_syncs_entire_root(self) -> None:
-        result = runner.invoke(app, ["sync"])
+    def test_requires_peer_option(self) -> None:
+        result = runner.invoke(app, ["sync", "a.txt"])
+
+        assert result.exit_code != 0
+        assert "--peer" in result.output
+
+    def test_reports_each_pushed_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_run_sync(
+            config_path: str,
+            paths: list[str],
+            peer_host: str,
+            peer_port: int,
+            *,
+            direction: str,
+        ) -> list[object]:
+            captured["paths"] = paths
+            captured["host"] = peer_host
+            captured["port"] = peer_port
+            captured["direction"] = direction
+            from securesync.explicit_sync import FileSyncOutcome
+
+            return [
+                FileSyncOutcome(relative_path="a.txt", direction="push", transferred_count=3),
+                FileSyncOutcome(relative_path="b/c.txt", direction="push", transferred_count=0),
+            ]
+
+        monkeypatch.setattr("securesync.explicit_sync.run_sync", fake_run_sync)
+        result = runner.invoke(
+            app, ["sync", "a.txt", "b/c.txt", "--peer", "192.168.1.20:22000"]
+        )
 
         assert result.exit_code == 0
-        assert "Syncing entire sync root..." in result.stdout
-        assert "Would sync:" not in result.stdout
+        assert captured["paths"] == ["a.txt", "b/c.txt"]
+        assert captured["host"] == "192.168.1.20"
+        assert captured["port"] == 22000
+        assert captured["direction"] == "push"
+        assert "a.txt: pushed to peer (3 chunk(s) transferred)" in result.stdout
+        assert "b/c.txt: pushed to peer (0 chunk(s) transferred)" in result.stdout
 
-    def test_explicit_paths_are_each_reported(self) -> None:
-        result = runner.invoke(app, ["sync", "a.txt", "b/c.txt"])
+    def test_reports_a_failed_file_and_exits_nonzero(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from securesync.explicit_sync import FileSyncOutcome
 
-        assert result.exit_code == 0
-        assert "Would sync: a.txt" in result.stdout
-        assert "Would sync: b/c.txt" in result.stdout
-        assert "Syncing entire sync root..." not in result.stdout
+        def fake_run_sync(
+            config_path: str,
+            paths: list[str],
+            peer_host: str,
+            peer_port: int,
+            *,
+            direction: str,
+        ) -> list[object]:
+            return [FileSyncOutcome(relative_path="a.txt", direction="push", error="boom")]
+
+        monkeypatch.setattr("securesync.explicit_sync.run_sync", fake_run_sync)
+        result = runner.invoke(app, ["sync", "a.txt", "--peer", "h:22000"])
+
+        assert result.exit_code != 0
+        assert "a.txt: failed (boom)" in result.output
+
+    def test_rejects_a_malformed_peer(self) -> None:
+        result = runner.invoke(app, ["sync", "a.txt", "--peer", "no-port-here"])
+
+        assert result.exit_code != 0
+        assert "HOST:PORT" in result.output
 
 
 class TestPullCommand:
-    def test_pull_without_from_device(self) -> None:
+    def test_pull_requires_peer_option(self) -> None:
         result = runner.invoke(app, ["pull", "a.txt"])
 
-        assert result.exit_code == 0
-        assert "Would pull a.txt" in result.stdout
-        assert "from" not in result.stdout
+        assert result.exit_code != 0
+        assert "--peer" in result.output
 
-    def test_pull_with_from_device(self) -> None:
-        result = runner.invoke(app, ["pull", "a.txt", "--from", "device-42"])
+    def test_reports_each_pulled_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_run_sync(
+            config_path: str,
+            paths: list[str],
+            peer_host: str,
+            peer_port: int,
+            *,
+            direction: str,
+        ) -> list[object]:
+            captured["direction"] = direction
+            captured["paths"] = paths
+            from securesync.explicit_sync import FileSyncOutcome
+
+            return [FileSyncOutcome(relative_path="a.txt", direction="pull", transferred_count=4)]
+
+        monkeypatch.setattr("securesync.explicit_sync.run_sync", fake_run_sync)
+        result = runner.invoke(app, ["pull", "a.txt", "--peer", "127.0.0.1:22010"])
 
         assert result.exit_code == 0
-        assert "Would pull a.txt from device-42" in result.stdout
+        assert captured["direction"] == "pull"
+        assert captured["paths"] == ["a.txt"]
+        assert "a.txt: pulled from peer (4 chunk(s) transferred)" in result.stdout
 
     def test_pull_requires_at_least_one_path(self) -> None:
-        result = runner.invoke(app, ["pull"])
+        result = runner.invoke(app, ["pull", "--peer", "h:22000"])
 
         assert result.exit_code != 0
 

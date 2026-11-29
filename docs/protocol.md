@@ -1,17 +1,17 @@
 # Protocol
 
-> Status: **v2 implemented** for the transport and manifest paths. The packet
-> header below is implemented in `core/protocol.py`; the v2 secure frame that
-> wraps it is implemented in
-> `infrastructure/networking/replay_protection.py` and
-> `infrastructure/networking/secure_channel.py`. Sections that describe
-> behaviour not yet built are marked *deferred*.
->
-> **Breaking change (Step 1d): protocol version 1 → 2.** v1 and v2 peers do not
-> interoperate. A v2 receiver rejects a v1 frame on the plaintext version byte,
-> before any decryption, with `UnsupportedVersionError`.
+The packet header below is implemented in `core/protocol.py`; the v2
+secure frame that wraps it lives in
+`infrastructure/networking/replay_protection.py` and
+`infrastructure/networking/secure_channel.py`. Sections describing
+behaviour that is not built yet are marked *deferred*.
 
-## 1. Design goals
+One breaking change to know about: protocol version 1 → 2. v1 and v2
+peers do not interoperate. A v2 receiver rejects a v1 frame on the
+plaintext version byte, before any decryption, with
+`UnsupportedVersionError`.
+
+## Design goals
 
 - **Small, fixed-size header** so a receiver can validate and route a
   packet before touching the (potentially large, streamed) payload.
@@ -22,7 +22,7 @@
   MessagePack, so new fields can be added to messages without a protocol
   version bump.
 
-## 2. Packet header layout
+## Packet header layout
 
 Fixed 32-byte header, big-endian:
 
@@ -53,7 +53,7 @@ compressed, optionally encrypted) MessagePack data.
  +--------------------------------------------------------+
 ```
 
-## 3. Packet types
+## Packet types
 
 | Value | Name | Purpose |
 |---|---|---|
@@ -68,7 +68,7 @@ compressed, optionally encrypted) MessagePack data.
 | `0xF0` | `ERROR` | Structured error response |
 | `0xFF` | `CLOSE` | Graceful session termination |
 
-## 4. Versioning strategy
+## Versioning strategy
 
 - The header's `version` field is a single monotonically increasing
   integer, not semver — the header layout itself only changes on a major,
@@ -83,9 +83,9 @@ compressed, optionally encrypted) MessagePack data.
   is a breaking change: a v1 peer's envelope has no version byte in that
   position, so v2 rejects it with `UnsupportedVersionError` before decrypting.
 
-## 5. Handshake sequence
+## Handshake sequence
 
-### 5.1 Implemented (v2)
+### Implemented (v2)
 
 The handshake is a single length-prefixed MessagePack request/response over the
 handshake port, not a sequence of `Packet` frames:
@@ -115,7 +115,7 @@ sequenceDiagram
     B->>A: v2 frames (r2i, counter 1..)
 ```
 
-### 5.2 Target (deferred)
+### Target (deferred)
 
 The multi-step `HELLO` / `KEY_EXCHANGE` / `AUTH` exchange below is the long-term
 target and is **not** what the code does today. It is part of the item 1e
@@ -144,9 +144,9 @@ sequenceDiagram
     Note over A,B: All packets from this point authenticated + encrypted<br/>under the negotiated session key
 ```
 
-## 6. Integrity and replay protection at the protocol layer
+## Integrity and replay protection at the protocol layer
 
-### 6.1 The v2 secure frame
+### The v2 secure frame
 
 Every message is a 4-byte length prefix followed by this frame:
 
@@ -161,7 +161,7 @@ header *including* `message_id` and `timestamp`, plus the payload.
 There are **no frame magic bytes**: the version byte is the first thing on the
 wire, which is what makes the v1 → v2 break detectable before decryption.
 
-### 6.2 Associated data
+### Associated data
 
 ```text
 [version:1][direction:1][packet_type:1][session_id:8]
@@ -177,7 +177,7 @@ concatenation would let `("ab","cd")` and `("abc","d")` produce identical AAD.
 `packet_type` is plaintext and covered by the AAD; after decryption the inner
 header's `packet_type` must equal the outer one.
 
-### 6.3 Nonce
+### Nonce
 
 ```text
 [direction:1][counter:8 big-endian][0x00 0x00 0x00]
@@ -196,7 +196,7 @@ frame carrying any other direction **before decrypting**. Because the nonce is
 deterministic, the receiver can recompute it from the plaintext direction and
 the decrypted `message_id` and reject a mismatch (`NonceMismatchError`).
 
-### 6.4 Key schedule
+### Key schedule
 
 HKDF-SHA256, every variable-length field length-prefixed (`lp(x)` = 2-byte
 big-endian length ‖ x):
@@ -212,7 +212,7 @@ The initiator sends with `i2r` and receives with `r2i`; the responder does the
 reverse. `session_id` is derived identically on both sides and is never
 transmitted during the handshake.
 
-### 6.5 Sessions and counters
+### Sessions and counters
 
 Sessions are keyed by `session_id` for O(1) receive lookup — no trial
 decryption across candidate sessions. Several sessions may exist concurrently
@@ -226,7 +226,7 @@ Unconfirmed sessions are evicted oldest-created-first; confirmed sessions only
 as a last resort, least-recently-used first. Idle timeouts are 60 s
 (unconfirmed) and 3600 s (confirmed); key lifetime is capped at 24 h.
 
-### 6.6 Receive order
+### Receive order
 
 1. cheap non-mutating pre-filters: version, session lookup, direction,
    `would_accept(counter)`;
@@ -243,14 +243,14 @@ cannot lock the legitimate sender out.
 `crc32` still catches accidental corruption before decryption — it is **not** a
 security mechanism. Tamper-resistance comes from the AEAD tag.
 
-### 6.7 Deferred
+### Deferred
 
 The following are not implemented yet and are tracked for item 1e: a
 transcript-bound signed handshake, an explicit key-confirmation message, and an
 explicit rekey/teardown signal. Untrusting a peer (item 1f) purges every
 session for that peer via `SessionStore.remove_by_peer`.
 
-## 7. Open questions
+## Open questions
 
 - Exact fragment reassembly strategy for `CHUNK_DATA` on very large files.
 - Whether `PEER_LIST` gossip is in scope for the first transfer

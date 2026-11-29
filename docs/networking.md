@@ -1,9 +1,6 @@
 # Networking
 
-> Status: **Current** — mDNS discovery and the encrypted TCP transfer
-> path are implemented.
-
-## 1. Discovery mechanisms
+## Discovery mechanisms
 
 SecureSync supports two complementary discovery mechanisms:
 
@@ -17,7 +14,7 @@ is ever included in a discovery packet. A discovered device becomes a
 *candidate* peer; it only becomes a *trusted* peer after the authentication
 and authorization steps in `docs/security.md` §3.
 
-## 2. Network topology
+## Network topology
 
 ```mermaid
 flowchart TB
@@ -43,7 +40,7 @@ Cross-network (WAN/NAT-traversed) sync is noted as a future relay-based
 extension and is explicitly **out of scope** for now — see
 `ROADMAP.md`.
 
-## 3. Peer lifecycle
+## Peer lifecycle
 
 ```mermaid
 sequenceDiagram
@@ -70,7 +67,7 @@ sequenceDiagram
     end
 ```
 
-## 4. Reconnect strategy
+## Reconnect strategy
 
 - Missed heartbeats beyond a configurable threshold mark a peer
   `Unreachable` (not removed — its trust state is preserved).
@@ -80,7 +77,7 @@ sequenceDiagram
 - A peer that returns via a *new* discovery announcement short-circuits the
   backoff timer and reconnects immediately.
 
-## 5. Connection security
+## Connection security
 
 All data-plane connections (i.e. everything beyond discovery) are TCP with
 TLS, and additionally wrapped in the application-layer AEAD scheme described

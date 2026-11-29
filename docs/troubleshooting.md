@@ -1,9 +1,5 @@
 # Troubleshooting
 
-> Status: **Living document** — this page grows as real issues surface
-> during development and from user reports. The fixed structure keeps
-> entries consistent.
-
 ## How to file an entry here
 
 Each entry follows this shape:

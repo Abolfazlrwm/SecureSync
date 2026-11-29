@@ -1,10 +1,10 @@
 # Configuration
 
-> Status: **Current** — this is the schema `YamlConfigLoader` parses and
-> the one `examples/config/`, `docker-compose.yml` and
-> `docs/deployment.md` use.
+This is the schema `YamlConfigLoader` parses, and the same one the
+files in `examples/config/`, `docker-compose.yml`, and the deployment
+guide use.
 
-## 1. Configuration sources
+## Configuration sources
 
 Right now two sources exist:
 
@@ -15,7 +15,7 @@ Right now two sources exist:
 Command-line flags and `SECURESYNC_*` environment variables are planned
 but not implemented yet; the daemon only takes `--config`.
 
-## 2. Schema (`config.yaml`)
+## Schema (`config.yaml`)
 
 ```yaml
 # "development", "testing" or "production". Selects the RuntimeProfile;
@@ -56,7 +56,7 @@ Unknown keys are ignored for now (there is no strict validation yet,
 see section 4), so a typo in a key fails silently by falling back to
 the default. That is a known gap, listed here on purpose.
 
-## 3. Environment variable mapping (planned)
+## Environment variable mapping (planned)
 
 Not implemented yet. The plan: variables mirror the YAML path,
 uppercased with `_` separators, and a double underscore `__` separates
@@ -64,7 +64,7 @@ nesting levels — e.g. `SECURESYNC_NETWORK__TRANSFER_PORT=8084` would
 override `network.transfer_port` (a single underscore stays available
 inside a key name without ambiguity).
 
-## 4. Validation
+## Validation
 
 Validation at load time is not implemented yet: the loader currently
 falls back to defaults for missing keys and trusts the types in the
@@ -73,7 +73,7 @@ error messages is a planned improvement; the loader will fail loudly
 on an unusable file (missing/invalid YAML) but not yet on a
 semantically wrong value.
 
-## 5. Hot reload (planned)
+## Hot reload (planned)
 
 Hot reload is not wired up yet; today a config change takes effect
 after a restart. The plan is to watch `config.yaml` with the existing

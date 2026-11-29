@@ -1,10 +1,10 @@
 # Deployment
 
-> Status: **Current** — the Dockerfile and docker-compose.yml in the
-> repository root follow this document; the systemd unit below is an
-> example template.
+The Dockerfile and docker-compose.yml in the repository root follow
+this page. The systemd unit at the bottom is a template to adapt, not
+a shipped file.
 
-## 1. Deployment diagram
+## Deployment diagram
 
 ```mermaid
 flowchart TB
@@ -35,7 +35,7 @@ SecureSync can run either as a native process (installed via `pip`) or as a
 container — the Dockerfile packages the exact same application, there is no
 container-specific code path.
 
-## 2. Running with Docker Compose (local multi-peer demo)
+## Running with Docker Compose (local multi-peer demo)
 
 ```bash
 docker compose up --build
@@ -47,7 +47,7 @@ and config file under `examples/`. This is the fastest way to see two
 peers discover and sync with each other without needing two physical
 machines.
 
-## 3. Running as a single container
+## Running as a single container
 
 ```bash
 docker build -t securesync:dev .
@@ -61,7 +61,7 @@ docker run -d \
 
 The image runs as a non-root user (`securesync`) — see the Dockerfile.
 
-## 4. Running natively (systemd)
+## Running natively (systemd)
 
 *(Example unit file.)*
 
@@ -79,7 +79,7 @@ User=securesync
 WantedBy=multi-user.target
 ```
 
-## 5. Ports
+## Ports
 
 | Port | Protocol | Purpose |
 |---|---|---|
@@ -88,7 +88,7 @@ WantedBy=multi-user.target
 
 Both are configurable — see `docs/configuration.md`.
 
-## 6. Upgrading
+## Upgrading
 
 Not covered yet: schema migrations, protocol version negotiation
 between an upgraded and a not-yet-upgraded peer, and rollback

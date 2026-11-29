@@ -1,11 +1,9 @@
 # Security
 
-> Status: **Current** — this document describes the cryptographic design
-> and threat model as implemented. It is a living document, revised
-> whenever a security-relevant decision is made (each such revision
-> gets an ADR — see `docs/adr/`).
+Security-relevant decisions each get an ADR under `docs/adr/`, and
+this page is revised as those land.
 
-## 1. Design principle
+## Design principle
 
 > **SecureSync never implements custom cryptographic primitives.**
 
@@ -23,7 +21,7 @@ has not been independently reviewed. TLS 1.3 with pinned self-signed
 certificates was considered and rejected for this project; the reasoning is in
 the design doc, §8.
 
-## 2. Cryptographic building blocks
+## Cryptographic building blocks
 
 | Purpose | Primitive | Notes |
 |---|---|---|
@@ -72,7 +70,7 @@ Counters start at 1; counter 0 is invalid.
   valid until it expires, so an in-flight transfer is not cut off. *Deferred:*
   an in-band rekey signal without a new TCP connection (item 1e).
 
-## 3. Threat model
+## Threat model
 
 Format follows a STRIDE-style walkthrough, scoped to what SecureSync's
 protocol and peer-authorization model are responsible for.
@@ -89,7 +87,7 @@ protocol and peer-authorization model are responsible for.
 | **Session-state exhaustion** | Attacker replays hellos to evict healthy sessions | Sessions are capped per peer (8) and per unconfirmed session (4), unconfirmed sessions are evicted oldest-created-first, and a replayed hello cannot downgrade or reset an already-confirmed session |
 | **Unauthorized peers** | A technically-valid device tries to sync without the user's consent | New device fingerprints require **explicit user authorization** (CLI prompt / config entry) before any manifest or chunk data is exchanged — trust is opt-in, never automatic |
 
-### 3.1 What the wire reveals
+### What the wire reveals
 
 `version`, `direction`, `packet_type` and `session_id` are **plaintext
 metadata**: they are authenticated by the AEAD tag (through the AAD) but not
@@ -97,7 +95,7 @@ confidential. A passive observer learns which session and packet type a frame
 belongs to and can count frames per session. File names, paths and contents
 remain inside the encrypted payload.
 
-### 3.2 Deferred to item 1e
+### Deferred to item 1e
 
 A transcript-bound signed handshake, an explicit key-confirmation message and an
 explicit rekey/teardown signal are **not implemented yet**. The handshake signs
@@ -124,7 +122,7 @@ Concretely, and as disclosed in
 `tests/security/test_handshake_replay.py` encodes all three, with the two
 malleability probes as strict expected failures until 1e lands.
 
-## 4. Explicitly out of scope (for now)
+## Explicitly out of scope (for now)
 
 - Protection against a fully compromised endpoint (malware with local
   filesystem access can always read plaintext files — no sync tool can
@@ -134,7 +132,7 @@ malleability probes as strict expected failures until 1e lands.
 - Anonymity / traffic analysis resistance (SecureSync hides file *contents*,
   not the fact that two IPs are syncing with each other).
 
-## 5. Key storage
+## Key storage
 
 Long-term identity keys are stored as raw bytes under the storage
 directory (`identity.private` / `identity.public`), with the private

@@ -87,8 +87,8 @@ def sync(
     paths: list[str] = typer.Argument(  # noqa: B008
         ..., help="Files to push; must live inside your sync directory"
     ),
-    peer: str = typer.Option(
-        ...,
+    peer: str | None = typer.Option(
+        None,
         "--peer",
         help="Where to push, as HOST:PORT (the peer's network.port)",
     ),
@@ -106,11 +106,11 @@ def sync(
 
 @app.command()
 def pull(
-    paths: list[str] = typer.Argument(
+    paths: list[str] = typer.Argument(  # noqa: B008
         ..., help="Files to pull; must live inside your sync directory"
-    ),  # noqa: B008,E501
-    peer: str = typer.Option(
-        ...,
+    ),
+    peer: str | None = typer.Option(
+        None,
         "--peer",
         help="Where to pull from, as HOST:PORT (the peer's network.port)",
     ),
@@ -164,7 +164,7 @@ def init(
 
 
 def _run_explicit(
-    paths: list[str], peer: str, config_path: str, direction: Literal["push", "pull"]
+    paths: list[str], peer: str | None, config_path: str, direction: Literal["push", "pull"]
 ) -> None:
     """Shared body of `sync --peer` and `pull --peer`.
 
@@ -173,6 +173,18 @@ def _run_explicit(
     configuration is restored afterwards — this process may be a test
     suite that configured logging its own way.
     """
+    if peer is None:
+        # Typer's own "missing option" output is a usage box that never
+        # names the flag, which is unhelpful for the one option this
+        # command cannot run without.
+        command = "sync" if direction == "push" else "pull"
+        role = "destination" if direction == "push" else "source"
+        typer.echo(
+            f"{command} needs a {role}: add --peer HOST:PORT"
+            " (the peer's network.port from its config.yaml)",
+            err=True,
+        )
+        raise typer.Exit(2)
 
     previous = structlog.get_config()
     structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))

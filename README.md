@@ -7,10 +7,13 @@ Encrypted peer-to-peer file synchronization, built from scratch in Python.
 
 [![CI](https://github.com/Abolfazlrwm/SecureSync/actions/workflows/ci.yml/badge.svg)](https://github.com/Abolfazlrwm/SecureSync/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/Abolfazlrwm/SecureSync/branch/main/graph/badge.svg)](https://codecov.io/gh/Abolfazlrwm/SecureSync)
+[![Docs](https://img.shields.io/badge/docs-securesync--zeta.vercel.app-526CF8)](https://securesync-zeta.vercel.app)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)]()
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 [![Status](https://img.shields.io/badge/status-beta-orange)]()
+
+<a href="https://securesync-zeta.vercel.app"><strong>Read the full documentation &rarr;</strong></a>
 
 </div>
 
@@ -36,7 +39,7 @@ filesystem, the network, or the database. Every adapter (TCP transport,
 cipher, mDNS discovery, SQLite storage) sits behind a port defined in the
 domain, so any of them can be swapped without touching the core logic.
 
-Full write-up: [docs/architecture.md](docs/architecture.md)
+Full write-up: [docs/architecture.md](docs/architecture.md) or the [rendered version](https://securesync-zeta.vercel.app/architecture/)
 
 ```mermaid
 flowchart LR

@@ -252,6 +252,7 @@ async def bootstrap(
         sync_root=Path(config.storage.sync_directory),
         chunking_strategy=chunking_strategy,
         chunk_size=config.storage.chunk_size,
+        discovery_enabled=config.network.discovery_enabled,
     )
 
     if on_ready is not None:

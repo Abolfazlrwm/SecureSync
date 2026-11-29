@@ -3,6 +3,15 @@
 All notable changes to this project are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- `sync` and `pull` without `--peer` now say so in their own words —
+  "sync needs a destination: add --peer HOST:PORT" — instead of Typer's
+  usage box, which exits non-zero but never names the one flag the
+  command cannot run without.
+
 ## [1.7.1] - 2026-11-29
 
 ### Fixed

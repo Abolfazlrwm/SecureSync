@@ -76,6 +76,7 @@ class SyncOrchestrator:
         sync_root: Path | None = None,
         chunking_strategy: ChunkingStrategy | None = None,
         chunk_size: int | None = None,
+        discovery_enabled: bool = True,
     ) -> None:
         """Initialize the orchestrator.
 
@@ -104,9 +105,17 @@ class SyncOrchestrator:
                 pushed, required when `sync_file_use_case` is set.
             chunk_size: Recorded on manifests built for pushed files,
                 required when `sync_file_use_case` is set.
+            discovery_enabled: Whether to run peer discovery at all.
+                Mirrors ``network.discovery_enabled`` in the config. With
+                it off, the daemon still serves explicit ``sync --peer``
+                pushes over its TCP listeners, but never touches mDNS —
+                what you want on hosts without multicast (containers,
+                CI sandboxes), where zeroconf registration can block and
+                take the whole daemon down with it.
         """
         self._metadata_repo = metadata_repo
         self._discovery_use_case = discovery_use_case
+        self._discovery_enabled = discovery_enabled
         self._download_use_case = download_use_case
         self._upload_use_case = upload_use_case
         self._conflict_use_case = conflict_use_case
@@ -153,13 +162,14 @@ class SyncOrchestrator:
         return self._download_use_case
 
     async def start(self) -> None:
-        """Start the synchronization engine, including real peer discovery."""
+        """Start the synchronization engine (and discovery, if enabled)."""
         if self._state != SyncState.IDLE:
             return
 
         self._state = SyncState.SCANNING
         self._stop_event.clear()
-        await self._discovery_use_case.start()
+        if self._discovery_enabled:
+            await self._discovery_use_case.start()
         self._sync_task = asyncio.create_task(self._run_sync_loop())
         logger.info("orchestrator_started")
 
@@ -168,7 +178,8 @@ class SyncOrchestrator:
         self._stop_event.set()
         if self._sync_task:
             await self._sync_task
-        await self._discovery_use_case.stop()
+        if self._discovery_enabled:
+            await self._discovery_use_case.stop()
         self._state = SyncState.IDLE
         logger.info("orchestrator_stopped")
 

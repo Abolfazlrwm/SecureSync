@@ -31,11 +31,13 @@ def _peer(device_id: str = "dev-1") -> Peer:
 def _orchestrator(
     metadata_repo: AsyncMock | None = None,
     discovery_use_case: AsyncMock | None = None,
+    discovery_enabled: bool = True,
 ) -> SyncOrchestrator:
     return SyncOrchestrator(
         metadata_repo=metadata_repo or AsyncMock(),
         discovery_use_case=discovery_use_case or AsyncMock(),
         conflict_use_case=AsyncMock(),
+        discovery_enabled=discovery_enabled,
     )
 
 
@@ -81,6 +83,28 @@ async def test_stop_actually_stops_discovery() -> None:
 
     discovery_use_case.stop.assert_awaited_once()
 
+
+@pytest.mark.asyncio
+async def test_discovery_disabled_never_touches_discovery() -> None:
+    """With `discovery_enabled=False` the daemon runs without mDNS at all.
+
+    For hosts without multicast (containers, CI sandboxes), where a
+    zeroconf registration can block and take the whole daemon down.
+    Explicit `sync --peer` pushes still work: they only use the TCP
+    listeners, which are wired outside the orchestrator.
+    """
+    discovery_use_case = AsyncMock()
+    orchestrator = _orchestrator(
+        discovery_use_case=discovery_use_case, discovery_enabled=False
+    )
+
+    await orchestrator.start()
+    assert orchestrator.state == SyncState.SCANNING
+    discovery_use_case.start.assert_not_awaited()
+
+    await orchestrator.stop()
+    assert orchestrator.state == SyncState.IDLE
+    discovery_use_case.stop.assert_not_awaited()
 
 @pytest.mark.asyncio
 async def test_handle_peer_discovered_refreshes_file_count_from_metadata_repo() -> None:

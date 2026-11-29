@@ -13,9 +13,11 @@ Encrypted peer-to-peer file synchronization, built from scratch in Python.
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 [![Status](https://img.shields.io/badge/status-beta-orange)]()
 
-<a href="https://securesync-zeta.vercel.app"><strong>Read the full documentation &rarr;</strong></a>
-
 </div>
+
+The documentation is rendered at
+[securesync-zeta.vercel.app](https://securesync-zeta.vercel.app):
+architecture, the protocol spec, the security model, and all 27 ADRs.
 
 ## What is SecureSync?
 

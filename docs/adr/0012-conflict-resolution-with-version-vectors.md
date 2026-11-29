@@ -18,7 +18,7 @@ SecureSync is a peer-to-peer system where concurrent modifications to the same f
 ## Consequences
 
 ### Positive
-- **Causal Accuracy**: Version vectors provide a robust way to detect concurrent changes without relying on synchronized physical clocks.
+- **Causal Accuracy**: Version vectors detect concurrent changes without relying on synchronized physical clocks.
 - **Flexibility**: The strategy pattern for merging allows the system to adapt to different user preferences or file types.
 - **Auditability**: Persisting conflict metadata ensures that conflicts are not silently ignored and can be audited.
 

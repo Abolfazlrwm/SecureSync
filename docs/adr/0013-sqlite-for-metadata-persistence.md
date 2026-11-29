@@ -20,7 +20,7 @@ The metadata layer requires replacing the temporary JSON-based persistence with 
 ## Consequences
 
 ### Positive
-- **Reliability**: SQLite provides ACID compliance and robust crash recovery.
+- **Reliability**: SQLite is ACID-compliant and recovers cleanly from crashes.
 - **Performance**: Relational indexing allows for efficient querying of large file sets.
 - **Scalability**: Can easily handle tens of thousands of files and millions of chunks.
 

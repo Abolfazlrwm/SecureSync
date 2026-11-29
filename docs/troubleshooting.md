@@ -37,5 +37,5 @@ Each entry follows this shape:
 - Search [existing issues](https://github.com/Abolfazlrwm/SecureSync/issues)
 - Open a new issue using the Bug report template
   (`.github/ISSUE_TEMPLATE/bug_report.yml`)
-- For security-related problems, see [SECURITY.md](../SECURITY.md) instead
+- For security-related problems, see [SECURITY.md](https://github.com/Abolfazlrwm/SecureSync/blob/main/SECURITY.md) instead
   of opening a public issue

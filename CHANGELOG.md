@@ -3,6 +3,34 @@
 All notable changes to this project are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.7.1] - 2026-11-29
+
+### Fixed
+
+- The `sync` and `pull` commands shipped in 1.7.0 were stubs: the ADRs
+  (0026, 0027) and the docs described an explicit push/pull engine, but
+  the code behind them never made it into the release. `securesync sync
+  FILE --peer HOST:PORT` now does what the docs always said — handshake
+  with the peer, pin its key on first use (TOFU), exchange chunk
+  manifests, and transfer only the chunks the peer is missing. The
+  receiving side records the completed file as its chunk baseline, so a
+  later push in the other direction is also a real delta.
+- `network.discovery_enabled: false` was parsed but never consulted: the
+  daemon always started mDNS, and on a host without multicast (containers,
+  CI sandboxes) the zeroconf registration could block for its full
+  timeout and then take the whole daemon down with an `EventLoopBlocked`
+  out of `orchestrator.start()`. The orchestrator now skips discovery
+  entirely when the flag is off. Explicit `sync --peer`/`pull --peer`
+  pushes never needed mDNS and work as before. Found while recording the
+  new two-device demo inside a multicast-less sandbox.
+
+### Added
+
+- `demo/run-demo.sh`: a scripted two-device run (laptop pushes a report
+  to a NAS daemon, checksums match, a one-line edit transfers exactly
+  one chunk) that anyone can run against a local install; the rendered
+  version lives on the site's demo page.
+
 ## [1.7.0] - 2026-11-26
 
 ### Added

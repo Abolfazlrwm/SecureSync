@@ -4,7 +4,9 @@ SecureSync keeps a folder in sync between two machines that can reach
 each other on the network. There is no server in the middle. The devices
 find each other over mDNS, prove who they are with Ed25519 identity keys,
 and move data over an encrypted TCP connection. When a file changes, only
-the chunks that changed are sent, not the whole file.
+the chunks that changed are sent, not the whole file. The
+[demo page](demo.md) shows a full two-device run before you install
+anything.
 
 It is a beta. The core works and is tested hard: 732 tests, 95% line
 coverage, and an end-to-end test that syncs a real file between two

@@ -1,0 +1,76 @@
+# A two-device demo
+
+Reading about a sync tool is not the same as watching one move a file.
+This page runs the whole thing: two devices, a real handshake, a 784 KB
+report crossing an encrypted connection, a one-line edit, and a second
+push that moves exactly one chunk. It is the script from
+[demo/run-demo.sh](https://github.com/Abolfazlrwm/SecureSync/blob/main/demo/run-demo.sh)
+in the repository, run for real and played back here.
+
+![Two-device demo: laptop pushes a report to a NAS, then pushes a one-line
+edit that transfers a single chunk](assets/demo-run.svg)
+
+The output above is from a real run — every line, including the
+checksums, is what the terminal printed. The animation smooths the
+pauses so it plays in about fifteen seconds. If you want the raw
+session instead, grab
+[demo-session.cast](assets/demo-session.cast) and run
+`asciinema cat demo-session.cast`; it replays the same output without
+any rendering.
+
+## What happens, step by step
+
+The script creates two temporary directories, `laptop` and `nas`, each
+with its own `config.yaml`, identity, and SQLite store. Discovery is
+switched off in both: the two devices sit on localhost, so mDNS would
+add nothing but noise. The NAS runs `securesync daemon`, which binds
+its three ports and waits.
+
+The laptop writes a report — 784,024 bytes, which is 12 chunks at the
+configured 64 KiB chunk size — and pushes it with
+`securesync sync report.md --peer 127.0.0.1:22010`. Before any file
+data moves, the two devices do an X25519 key exchange signed with their
+Ed25519 identity keys. This is the first time they meet, so the laptop
+pins the NAS's key into its trust store; from now on, any other key
+claiming to be `nas` is refused. Then the laptop sends a manifest of
+chunk hashes, the NAS says which ones it is missing, and 12 chunks go
+over the wire. Both sides print the same SHA-256, which is not a
+coincidence — the NAS verified every chunk against the digest the
+laptop declared before writing a byte (ADR 0027 covers how the
+handshake protects this exchange).
+
+Then the last line of the report changes: `STATUS: DRAFT` becomes
+`STATUS: APPROVED`. The second push transfers **1** chunk, not 12.
+That number is honest rather than lucky: the edit sits deliberately at
+the end of the file because fixed-size chunking cuts at every 64 KiB
+boundary. A change on line one shifts every boundary after it, and all
+12 chunks would differ even though 99.9% of the bytes did not. Editing
+the tail leaves the first 11 chunks byte-identical, so the delta
+calculation has something to skip. On a real deployment the same logic
+applies wherever your editor happens to write — appended logs, for
+instance, behave like the demo.
+
+## Run it yourself
+
+The script needs nothing but Python 3.12 and a `securesync` on PATH:
+
+```
+git clone https://github.com/Abolfazlrwm/SecureSync
+cd SecureSync
+pip install -e .
+bash demo/run-demo.sh
+```
+
+or, without a checkout, install a wheel from the
+[releases page](https://github.com/Abolfazlrwm/SecureSync/releases)
+and run `bash demo/run-demo.sh` from anywhere. It finishes in a few
+seconds, prints matching checksums twice, and removes both temporary
+devices on exit — no root, nothing persistent, and nothing leaves
+localhost. If a step fails, the NAS's `daemon.log` inside the
+temporary directory is kept until the script exits; the
+[troubleshooting page](troubleshooting.md) explains the log lines.
+
+One thing the demo does not show: continuous background syncing. The
+laptop pushes when the script says so; the daemon's own
+discovery-and-push loop is described in
+[networking.md](networking.md).

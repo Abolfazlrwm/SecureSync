@@ -18,6 +18,10 @@ Encrypted peer-to-peer file synchronization, built from scratch in Python.
 The documentation is rendered at
 [securesync-zeta.vercel.app](https://securesync-zeta.vercel.app):
 architecture, the protocol spec, the security model, and all 27 ADRs.
+The [demo page](https://securesync-zeta.vercel.app/demo/) plays a
+recorded two-device run, and the script behind it ships in
+[demo/run-demo.sh](demo/run-demo.sh) if you would rather run it
+yourself.
 
 ## What is SecureSync?
 

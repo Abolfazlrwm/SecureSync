@@ -67,6 +67,7 @@ extra:
 
 nav:
   - Home: index.md
+  - Demo: demo.md
   - Architecture: architecture.md
   - Protocol: protocol.md
   - Security: security.md

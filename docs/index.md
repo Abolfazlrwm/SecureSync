@@ -1,96 +1,70 @@
 # SecureSync
 
-**Encrypted peer-to-peer file synchronization, built from scratch in Python.**
+SecureSync keeps a folder in sync between two machines that can reach
+each other on the network. There is no server in the middle. The devices
+find each other over mDNS, prove who they are with Ed25519 identity keys,
+and move data over an encrypted TCP connection. When a file changes, only
+the chunks that changed are sent, not the whole file.
 
-Sync files between your own devices over an AES-256-GCM encrypted TCP
-connection — no central server, no cloud account, no third party seeing
-your data. Devices find each other through mDNS, authenticate each other
-with Ed25519 identity keys, and transfer only the chunks that actually
-changed.
+It is a beta. The core works and is tested hard: 732 tests, 95% line
+coverage, and an end-to-end test that syncs a real file between two
+processes over real sockets on every push. That said, it is built for
+machines on the same network, or already connected by a VPN you run
+yourself. There is no NAT traversal and no relay yet, and the filesystem
+watcher is not wired into the daemon loop, so a sync happens when you ask
+for it rather than the instant a file is saved. The
+[roadmap](https://github.com/Abolfazlrwm/SecureSync/blob/main/ROADMAP.md)
+tracks all of this.
 
-<div class="grid cards" markdown>
+## Getting started
 
-- :material-shield-lock-outline:{ .lg .middle } **End-to-end encrypted**
+Grab a wheel from the
+[releases page](https://github.com/Abolfazlrwm/SecureSync/releases)
+(the package is not on PyPI), check it against the shipped
+`SHA256SUMS.txt`, and install it. Then run this on each machine:
 
-  ---
-
-  X25519 key exchange with transcript binding, AES-256-GCM and
-  ChaCha20-Poly1305 AEAD, explicit replay protection on every frame.
-
-- :material-file-sync-outline:{ .lg .middle } **Delta sync, real-time**
-
-  ---
-
-  Streaming, bounded-memory chunking with SHA-256 content addressing:
-  only changed chunks ever cross the network, as the filesystem watcher
-  sees them.
-
-- :material-lan-connect:{ .lg .middle } **Serverless peer discovery**
-
-  ---
-
-  Peers announce themselves over mDNS and pair with
-  trust-on-first-use; a short safety wordlist lets humans confirm the
-  channel out of band.
-
-- :material-source-branch:{ .lg .middle } **Version vectors**
-
-  ---
-
-  Conflicts are detected, not overwritten — pluggable merge strategies
-  decide push / pull / conflict / no-op from version vectors, not
-  timestamps.
-
-- :material-flask-outline:{ .lg .middle } **Proven, not promised**
-
-  ---
-
-  732 tests at 95% line coverage, property-based decoders, a dedicated
-  security suite (path traversal, replay, impersonation), and an
-  end-to-end test that syncs a file between two real processes.
-
-- :material-package-variant-closed:{ .lg .middle } **One command**
-
-  ---
-
-  A single `securesync` CLI: init, config, peers, sync, pull, trust,
-  daemon — with YAML configuration and a live status dashboard.
-
-</div>
-
-## Quick start
-
-```bash
-pip install securesync            # once published; otherwise grab the
-                                  # wheel from the GitHub Releases page
-
-# On each device:
-securesync init --storage-dir ~/.securesync
-securesync peers                  # see who is on the network
-securesync daemon                 # discover peers, sync automatically
+```
+securesync init --storage-dir ~/.securesync   # create an identity and storage
+securesync peers                              # who is on the network
+securesync sync path/to/file.txt              # push a file to peers now
+securesync daemon                             # keep syncing in the background
 ```
 
-The full walkthrough, including pairing two devices and wiring a
-`config.yaml`, is in the [configuration guide](configuration.md).
+The first time two machines meet, neither trusts the other yet. Each one
+pins the other's key on first use, and a short list of safety words lets
+you confirm out of band that you are talking to the machine you think you
+are. The handshake, pairing two devices step by step, and every key in
+`config.yaml` are covered in the
+[configuration guide](configuration.md). If `peers` finds nothing, the
+[troubleshooting page](troubleshooting.md) lists the usual causes.
 
-## Where to go next
+## Reading the internals
 
-| Document | What it covers |
-|---|---|
-| [Architecture](architecture.md) | Layer layout, ports and adapters, technology decisions |
-| [Protocol](protocol.md) | Wire format: headers, frames, handshake v3 |
-| [Security](security.md) | Threat model, crypto choices, known gaps |
-| [Performance](performance.md) | Recorded benchmarks and methodology |
-| [Configuration](configuration.md) | Every config key the loader actually parses |
-| [Deployment](deployment.md) | Docker, systemd, multi-device setups |
-| [Troubleshooting](troubleshooting.md) | Symptoms, causes, fixes |
-| [ADRs](adr/README.md) | All 27 architecture decisions and their reasoning |
+The protocol and the code are documented in full, which is not always the
+case for a project at this stage, so put it to use:
 
-## Status
+- [Architecture](architecture.md): the layers, what each one is allowed
+  to know about the others, and why they are separated that way.
+- [Protocol](protocol.md): the wire format. The 32-byte header, the
+  MessagePack payloads, and handshake v3.
+- [Security](security.md): the threat model, what the crypto protects
+  against, and what it does not.
+- [Networking](networking.md): mDNS discovery and the TCP transports.
+- [Performance](performance.md): recorded benchmarks and how they were
+  measured.
 
-SecureSync is a working beta: sync, discovery, encryption, conflict
-handling and the push receiver all work over real TCP, and are verified
-end to end on every push. The honest list of what is *not* implemented
-yet — deployment polish, NAT traversal, mobile targets — lives in
-[ROADMAP.md](https://github.com/Abolfazlrwm/SecureSync/blob/main/ROADMAP.md)
-and is worth reading before production use.
+The 27 [ADRs](adr/README.md) record the design decisions and their
+reasoning, including
+[ADR 0027](adr/0027-handshake-transcript-binding-gap.md), where a
+suspected handshake replay break turned out to be false on testing, but
+the protection was found to be accidental, and was then enforced properly
+in the v3 handshake.
+
+## Running it for real
+
+[Deployment](deployment.md) covers Docker, systemd units, and
+multi-device setups. Bugs and questions go to the
+[issue tracker](https://github.com/Abolfazlrwm/SecureSync/issues);
+security problems go to
+[SECURITY.md](https://github.com/Abolfazlrwm/SecureSync/blob/main/SECURITY.md)
+instead of a public issue.

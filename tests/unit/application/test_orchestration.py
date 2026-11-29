@@ -94,9 +94,7 @@ async def test_discovery_disabled_never_touches_discovery() -> None:
     listeners, which are wired outside the orchestrator.
     """
     discovery_use_case = AsyncMock()
-    orchestrator = _orchestrator(
-        discovery_use_case=discovery_use_case, discovery_enabled=False
-    )
+    orchestrator = _orchestrator(discovery_use_case=discovery_use_case, discovery_enabled=False)
 
     await orchestrator.start()
     assert orchestrator.state == SyncState.SCANNING
@@ -105,6 +103,7 @@ async def test_discovery_disabled_never_touches_discovery() -> None:
     await orchestrator.stop()
     assert orchestrator.state == SyncState.IDLE
     discovery_use_case.stop.assert_not_awaited()
+
 
 @pytest.mark.asyncio
 async def test_handle_peer_discovered_refreshes_file_count_from_metadata_repo() -> None:

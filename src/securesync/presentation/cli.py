@@ -106,7 +106,9 @@ def sync(
 
 @app.command()
 def pull(
-    paths: list[str] = typer.Argument(..., help="Files to pull; must live inside your sync directory"),  # noqa: B008,E501
+    paths: list[str] = typer.Argument(
+        ..., help="Files to pull; must live inside your sync directory"
+    ),  # noqa: B008,E501
     peer: str = typer.Option(
         ...,
         "--peer",

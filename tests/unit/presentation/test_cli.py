@@ -133,9 +133,7 @@ class TestSyncCommand:
             ]
 
         monkeypatch.setattr("securesync.explicit_sync.run_sync", fake_run_sync)
-        result = runner.invoke(
-            app, ["sync", "a.txt", "b/c.txt", "--peer", "192.168.1.20:22000"]
-        )
+        result = runner.invoke(app, ["sync", "a.txt", "b/c.txt", "--peer", "192.168.1.20:22000"])
 
         assert result.exit_code == 0
         assert captured["paths"] == ["a.txt", "b/c.txt"]
@@ -145,9 +143,7 @@ class TestSyncCommand:
         assert "a.txt: pushed to peer (3 chunk(s) transferred)" in result.stdout
         assert "b/c.txt: pushed to peer (0 chunk(s) transferred)" in result.stdout
 
-    def test_reports_a_failed_file_and_exits_nonzero(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_reports_a_failed_file_and_exits_nonzero(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from securesync.explicit_sync import FileSyncOutcome
 
         def fake_run_sync(

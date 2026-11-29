@@ -240,9 +240,7 @@ class TestExplicitSync:
                 assert (sync_a / "report.md").read_bytes() == _REPORT_BODY
 
                 # The pulled copy carries the peer's version vector.
-                repo = SqliteMetadataRepository(
-                    tmp_path / "device-a" / "storage" / "metadata.db"
-                )
+                repo = SqliteMetadataRepository(tmp_path / "device-a" / "storage" / "metadata.db")
                 await repo.connect()
                 try:
                     meta = await repo.get_file_metadata("report.md")
@@ -261,9 +259,7 @@ class TestExplicitSync:
         outside.write_bytes(b"not in the sync root")
 
         with pytest.raises(ExplicitSyncError, match="outside this device's sync directory"):
-            await sync_paths(
-                str(config_a), [str(outside)], "127.0.0.1", 19795, direction="push"
-            )
+            await sync_paths(str(config_a), [str(outside)], "127.0.0.1", 19795, direction="push")
 
     async def test_push_reports_an_unreachable_peer(self, tmp_path: Path) -> None:
         config_a, sync_a = _write_config(tmp_path, device_id="device-a", base_port=19800)
@@ -273,6 +269,4 @@ class TestExplicitSync:
 
         # Nothing listens on this port.
         with pytest.raises(ExplicitSyncError, match="could not reach"):
-            await sync_paths(
-                str(config_a), ["report.md"], "127.0.0.1", 59999, direction="push"
-            )
+            await sync_paths(str(config_a), ["report.md"], "127.0.0.1", 59999, direction="push")

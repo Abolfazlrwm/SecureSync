@@ -20,7 +20,7 @@ SecureSync involves multiple asynchronous components (discovery, transfer, watch
 ### Positive
 - **Centralized Control**: Provides a single entry point for controlling the synchronization engine.
 - **Observability**: Centralized metrics and state tracking make it easier to monitor the system's health.
-- **Robustness**: Proper state management prevents illegal transitions and handles errors gracefully.
+- **State safety**: Illegal transitions are rejected rather than silently handled, and errors get a defined path out of the machine.
 
 ### Negative / Trade-offs
 - **Coupling**: The orchestrator is naturally coupled to many other components, as its job is to coordinate them.

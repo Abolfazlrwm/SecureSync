@@ -1,0 +1,116 @@
+site_name: SecureSync
+site_description: Encrypted peer-to-peer file synchronization engine
+site_author: Abolfazl Ranjbaran
+# Updated to the production deployment once Vercel assigns it; used to
+# generate canonical URLs and the sitemap.
+site_url: https://securesync.vercel.app
+
+repo_url: https://github.com/Abolfazlrwm/SecureSync
+repo_name: Abolfazlrwm/SecureSync
+edit_uri: edit/main/docs/
+
+copyright: MIT licensed &mdash; see the repository LICENSE
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    # Light first: it matches the default GitHub rendering.
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  icon:
+    repo: fontawesome/brands/github
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - def_list
+  - toc:
+      permalink: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      # Mermaid diagrams (architecture, protocol, deployment docs).
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+extra:
+  generator: false
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/Abolfazlrwm/SecureSync
+
+nav:
+  - Home: index.md
+  - Architecture: architecture.md
+  - Protocol: protocol.md
+  - Security: security.md
+  - Networking: networking.md
+  - Performance: performance.md
+  - Operations:
+      - Configuration: configuration.md
+      - Deployment: deployment.md
+      - Troubleshooting: troubleshooting.md
+  - Development: development.md
+  - Design:
+      - Replay protection (1d): design/1d-replay-protection.md
+      - Handshake v3 (1e): design/1e-handshake.md
+      - Handshake v3 test vectors: design/1e-test-vectors.md
+  - ADRs:
+      - adr/README.md
+      - adr/0001-clean-architecture-with-ports-and-adapters.md
+      - adr/0002-asyncio-as-the-async-runtime.md
+      - adr/0003-cryptography-pyca-as-the-crypto-library.md
+      - adr/0004-binary-header-with-msgpack-payload.md
+      - adr/0005-sqlite-for-metadata-storage.md
+      - adr/0006-filesystem-watcher-port-and-watchdog-adapter.md
+      - adr/0007-chunking-strategy-as-a-pluggable-port.md
+      - adr/0008-synchronous-chunk-engine-core-with-async-boundary.md
+      - adr/0009-content-addressable-delta-computation.md
+      - adr/0010-persistent-manifest-storage-is-chunk-repository.md
+      - adr/0011-peer-discovery-with-mdns-and-in-memory-repo.md
+      - adr/0012-conflict-resolution-with-version-vectors.md
+      - adr/0013-sqlite-for-metadata-persistence.md
+      - adr/0014-synchronization-orchestrator-state-machine.md
+      - adr/0015-production-runtime-and-configuration.md
+      - adr/0016-in-process-encrypted-transport.md
+      - adr/0017-tcp-transfer-transport.md
+      - adr/0018-key-exchange-handshake.md
+      - adr/0019-peer-authentication-and-trust-on-first-use.md
+      - adr/0020-multi-peer-session-keys-and-main-py-wiring.md
+      - adr/0021-manifest-exchange-protocol.md
+      - adr/0022-file-synchronization-use-case.md
+      - adr/0023-automatic-push-on-peer-discovery.md
+      - adr/0024-version-aware-sync-direction.md
+      - adr/0025-end-to-end-sync-verification.md
+      - adr/0026-push-receiver.md
+      - adr/0027-handshake-transcript-binding-gap.md
+
+strict: true

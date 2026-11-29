@@ -25,6 +25,9 @@ benchmarks/results/
 examples/data/**/*
 !examples/data/**/.gitkeep
 
+# Docs site build output
+site/
+
 # Environment
 .env
 .env.*
@@ -35,3 +38,6 @@ examples/data/**/*
 .DS_Store
 # Hypothesis
 .hypothesis/
+
+# Vercel CLI
+.vercel

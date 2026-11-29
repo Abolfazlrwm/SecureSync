@@ -42,11 +42,12 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Final, Protocol
 
 import structlog
 
-from securesync.domain.chunking import ChunkHasher
+from securesync.domain.chunk import ChunkCollection
+from securesync.domain.chunking import ChunkHasher, ChunkRepository
 from securesync.domain.conflict import VersionVector
 from securesync.domain.metadata import FileMetadata, MetadataRepository
 from securesync.domain.reconstruction import FileReconstructor
@@ -61,6 +62,12 @@ _MIB: Final = 1024 * 1024
 
 class PushRejectedError(SecureSyncError, ValueError):
     """Raised when an arriving push is malformed, unverifiable, or out of bounds."""
+
+
+class ManifestBuilder(Protocol):
+    """Callable that rebuilds a file's chunk manifest from its bytes on disk."""
+
+    async def __call__(self, path: Path) -> ChunkCollection: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +144,8 @@ class ReceivePushedFilesUseCase:
         own_device_id: str,
         hasher: ChunkHasher,
         limits: PushLimits | None = None,
+        chunk_repository: ChunkRepository | None = None,
+        manifest_builder: ManifestBuilder | None = None,
     ) -> None:
         """Initialize the use case.
 
@@ -158,6 +167,15 @@ class ReceivePushedFilesUseCase:
                 can be checked against the digest the sender declared.
             limits: Resource ceilings for arriving pushes. Defaults to
                 :class:`PushLimits`.
+            chunk_repository: Where each completed file's chunk manifest
+                is recorded as this device's baseline. Without it (and
+                `manifest_builder`), this device serves an empty manifest
+                to future peers and every push to it re-sends the whole
+                file instead of a delta.
+            manifest_builder: Rebuilds a completed file's manifest by
+                hashing the bytes actually on disk, so the baseline
+                matches reality even if the sender's chunk layout
+                shifted. Required together with `chunk_repository`.
         """
         self._transport = transport
         self._sync_root = sync_root
@@ -166,6 +184,8 @@ class ReceivePushedFilesUseCase:
         self._own_device_id = own_device_id
         self._hasher = hasher
         self._limits = limits or PushLimits()
+        self._chunk_repository = chunk_repository
+        self._manifest_builder = manifest_builder
         self._pending: dict[str, _PendingFile] = {}
 
     async def run_forever(self) -> None:
@@ -300,7 +320,7 @@ class ReceivePushedFilesUseCase:
             )
 
     async def _finalize(self, relative_path: str, destination: Path, pending: _PendingFile) -> None:
-        """Commit the assembled file atomically, then record its metadata."""
+        """Commit the assembled file atomically, then record its metadata and baseline."""
         self._file_reconstructor.commit_partial(destination, pending.partial)
         self._pending.pop(relative_path, None)
 
@@ -323,6 +343,26 @@ class ReceivePushedFilesUseCase:
                 last_modified=datetime.now(UTC),
             )
         )
+
+        # Record the completed file as this device's chunk baseline,
+        # rebuilt from the bytes actually on disk so it stays true
+        # even if the sender's chunk layout shifted between versions.
+        # Without this, this device advertises an empty manifest and
+        # every future push to it re-sends the whole file.
+        if self._chunk_repository is not None and self._manifest_builder is not None:
+            try:
+                manifest = await self._manifest_builder(destination)
+                await asyncio.to_thread(self._chunk_repository.save, manifest)
+            except (ChunkEngineError, OSError) as exc:
+                # The file itself is already committed; a missing or
+                # stale baseline only costs the next delta some
+                # redundant transfers, never a wrong file.
+                logger.warning(
+                    "push_baseline_save_failed",
+                    relative_path=relative_path,
+                    error=str(exc),
+                )
+
         logger.info("push_received_and_reconstructed", relative_path=relative_path)
 
     async def _sweep_expired_partials(self) -> None:

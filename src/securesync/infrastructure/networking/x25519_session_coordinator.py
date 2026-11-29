@@ -41,7 +41,26 @@ class X25519SessionCoordinator(SessionCoordinator):
         """
         if self._sessions.has_confirmed_session(peer.device_id):
             return
-        result = await self._handshake.initiate(peer.address.ip_address, peer.address.port)
+        await self.connect_to_address(peer.address.ip_address, peer.address.port)
+
+    async def connect_to_address(self, host: str, port: int) -> str:
+        """Handshake with a peer known only by address, and return its device ID.
+
+        The explicit CLI sync path (`securesync sync --peer HOST:PORT`)
+        knows where to reach a peer but not its device ID yet — that is
+        the responder's half of the handshake result. `ensure_session`
+        can't be used there because it keys its "already have one"
+        check on the device ID.
+
+        Args:
+            host: The peer's handshake host.
+            port: The peer's handshake port.
+
+        Returns:
+            The device ID the responder identified itself as, which is
+            also the key the new session is recorded under.
+        """
+        result = await self._handshake.initiate(host, port)
         self._sessions.put(
             PeerSession(
                 peer_id=result.peer_device_id,
@@ -51,10 +70,11 @@ class X25519SessionCoordinator(SessionCoordinator):
                 receive_key=result.receive_key,
                 transfer_port=result.peer_transfer_port,
                 manifest_port=result.peer_manifest_port,
-                # The initiator's session is confirmed as soon as the
-                # responder's signed reply has verified — which `initiate`
-                # has already done by the time it returns.
+                # Same reasoning as `ensure_session`: the responder's
+                # signed reply has verified by the time `initiate`
+                # returns, so the session starts confirmed.
                 confirmed=True,
             )
         )
         logger.info("session_established", peer_device_id=result.peer_device_id)
+        return result.peer_device_id

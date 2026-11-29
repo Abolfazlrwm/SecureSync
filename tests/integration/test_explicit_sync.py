@@ -1,0 +1,278 @@
+"""End-to-end test of the explicit CLI sync path (`securesync sync --peer`).
+
+The receiving side is a real `bootstrap()`'d daemon (device-b), exactly
+as the daemon runs, with discovery off. The sending side is
+`sync_paths()` — the exact code `securesync sync` executes, with no
+test hooks — pointed at 127.0.0.1. Real handshake with trust-on-first-use
+pinning, real manifest exchange, real chunk transfer, and a real delta:
+the second push moves one changed chunk, not the whole file.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import math
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import yaml
+
+from securesync.application.orchestration import SyncOrchestrator
+from securesync.explicit_sync import ExplicitSyncError, sync_paths
+from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
+from securesync.infrastructure.metadata.sqlite_metadata_repository import SqliteMetadataRepository
+from securesync.main import bootstrap
+
+_SYNC_TIMEOUT = 10.0
+_POLL_INTERVAL = 0.1
+_CHUNK_SIZE = 64 * 1024
+
+#: Deterministic body of ~768 KB: with 64 KiB chunks that is twelve
+#: chunks, which keeps the delta test honest (an edit inside chunk 1
+#: must move one chunk, not twelve).
+_REPORT_LINES = 16_000
+_REPORT_BODY = b"".join(
+    f"line {i:05d}: quarterly figures and margin notes\n".encode() for i in range(_REPORT_LINES)
+)
+_EXPECTED_CHUNKS = math.ceil(len(_REPORT_BODY) / _CHUNK_SIZE)
+
+
+def _write_config(
+    tmp_path: Path, *, device_id: str, base_port: int, with_sync_dir: bool = True
+) -> tuple[Path, Path]:
+    """Write a real config.yaml; return (config_path, sync_dir)."""
+    storage_dir = tmp_path / device_id / "storage"
+    sync_dir = tmp_path / device_id / "sync"
+    storage_dir.mkdir(parents=True)
+    if with_sync_dir:
+        sync_dir.mkdir(parents=True)
+
+    config = {
+        "device_id": device_id,
+        "profile": "testing",
+        "storage": {
+            "sync_directory": str(sync_dir),
+            "database_path": str(storage_dir / "metadata.db"),
+            "chunk_repository_path": str(storage_dir / "chunks"),
+            "chunk_size": _CHUNK_SIZE,
+        },
+        "network": {
+            "port": base_port,
+            "transfer_port": base_port + 1,
+            "manifest_port": base_port + 2,
+            "discovery_enabled": False,
+        },
+        "log_level": "INFO",
+    }
+    config_path = tmp_path / device_id / "config.yaml"
+    config_path.write_text(yaml.dump(config))
+    return config_path, sync_dir
+
+
+class _Device:
+    """A running bootstrap()'d instance, captured via the on_ready hook."""
+
+    def __init__(self, sync_dir: Path) -> None:
+        self.sync_dir = sync_dir
+        self.orchestrator: SyncOrchestrator | None = None
+        self.task: asyncio.Task[None] | None = None
+        self._ready = asyncio.Event()
+
+    def _on_ready(self, orchestrator: SyncOrchestrator) -> None:
+        self.orchestrator = orchestrator
+        self._ready.set()
+
+    async def wait_ready(self) -> None:
+        await asyncio.wait_for(self._ready.wait(), timeout=5)
+
+    async def stop(self) -> None:
+        assert self.task is not None
+        self.task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(self.task, timeout=5)
+
+
+async def _start_device(config_path: Path, sync_dir: Path) -> _Device:
+    device = _Device(sync_dir)
+    device.task = asyncio.create_task(bootstrap(str(config_path), on_ready=device._on_ready))
+    await device.wait_ready()
+    return device
+
+
+async def _wait_for_file(path: Path, expected: bytes) -> None:
+    elapsed = 0.0
+    while elapsed < _SYNC_TIMEOUT:
+        if path.exists() and path.read_bytes() == expected:  # noqa: ASYNC240
+            return
+        await asyncio.sleep(_POLL_INTERVAL)
+        elapsed += _POLL_INTERVAL
+    raise AssertionError(f"{path} did not arrive with the expected bytes within {_SYNC_TIMEOUT}s")
+
+
+async def _wait_for_baseline(storage_dir: Path, file_path: Path) -> None:
+    """Wait until the receiving device's chunk baseline for `file_path` is saved.
+
+    The file is renamed into place one step before its baseline is
+    hashed and recorded, and a push or pull that arrives in between
+    sees an empty manifest — a race only a test is fast enough to hit.
+    """
+    repo = FileChunkRepository(storage_dir=storage_dir / "chunks")
+    elapsed = 0.0
+    while elapsed < _SYNC_TIMEOUT:
+        if await asyncio.to_thread(repo.load, file_path) is not None:
+            return
+        await asyncio.sleep(_POLL_INTERVAL)
+        elapsed += _POLL_INTERVAL
+    raise AssertionError(f"baseline for {file_path} was not recorded within {_SYNC_TIMEOUT}s")
+
+
+class TestExplicitSync:
+    async def test_push_moves_a_new_file_and_pins_the_peer(self, tmp_path: Path) -> None:
+        config_a, sync_a = _write_config(tmp_path, device_id="device-a", base_port=19710)
+        config_b, sync_b = _write_config(tmp_path, device_id="device-b", base_port=19720)
+
+        with (
+            patch("securesync.infrastructure.networking.mdns_discovery.Zeroconf"),
+            patch("securesync.infrastructure.networking.mdns_discovery.ServiceBrowser"),
+        ):
+            device_b = await _start_device(config_b, sync_b)
+            try:
+                (sync_a / "report.md").write_bytes(_REPORT_BODY)
+
+                outcomes = await sync_paths(
+                    str(config_a), ["report.md"], "127.0.0.1", 19720, direction="push"
+                )
+
+                assert len(outcomes) == 1
+                assert outcomes[0].error is None
+                assert outcomes[0].transferred_count == _EXPECTED_CHUNKS
+                assert outcomes[0].direction == "push"
+
+                await _wait_for_file(sync_b / "report.md", _REPORT_BODY)
+
+                # Trust-on-first-use: the handshake pinned device-b's
+                # identity into the same trust store the daemon reads.
+                trust_file = tmp_path / "device-a" / "storage" / "trusted_peers.json"
+                pinned = json.loads(trust_file.read_text())
+                assert "device-b" in pinned
+
+                # The receiver recorded the version vector the push
+                # carried, not one it invented.
+                assert device_b.orchestrator is not None
+                meta = await device_b.orchestrator.metadata_repo.get_file_metadata("report.md")
+                assert meta is not None
+                assert meta.version_vector.counters.get("device-a") == 1
+            finally:
+                await device_b.stop()
+
+    async def test_second_push_transfers_only_the_changed_chunk(self, tmp_path: Path) -> None:
+        config_a, sync_a = _write_config(tmp_path, device_id="device-a", base_port=19740)
+        config_b, sync_b = _write_config(tmp_path, device_id="device-b", base_port=19750)
+
+        with (
+            patch("securesync.infrastructure.networking.mdns_discovery.Zeroconf"),
+            patch("securesync.infrastructure.networking.mdns_discovery.ServiceBrowser"),
+        ):
+            device_b = await _start_device(config_b, sync_b)
+            try:
+                (sync_a / "report.md").write_bytes(_REPORT_BODY)
+                first = await sync_paths(
+                    str(config_a), ["report.md"], "127.0.0.1", 19750, direction="push"
+                )
+                assert first[0].transferred_count == _EXPECTED_CHUNKS
+                await _wait_for_file(sync_b / "report.md", _REPORT_BODY)
+                await _wait_for_baseline(tmp_path / "device-b" / "storage", sync_b / "report.md")
+
+                # Rewrite twenty bytes inside chunk 1 only (chunk 1
+                # covers 65536..131071), replacing bytes with exactly
+                # as many bytes as were there: everything after chunk 1
+                # stays byte-identical, so the delta must be one chunk.
+                edited = bytearray(_REPORT_BODY)
+                edited[70_000:70_020] = b"REVISED-REVISED-REVI"
+                revised = bytes(edited)
+                (sync_a / "report.md").write_bytes(revised)
+
+                second = await sync_paths(
+                    str(config_a), ["report.md"], "127.0.0.1", 19750, direction="push"
+                )
+                assert second[0].error is None
+                assert second[0].transferred_count == 1
+
+                await _wait_for_file(sync_b / "report.md", revised)
+
+                assert device_b.orchestrator is not None
+                meta = await device_b.orchestrator.metadata_repo.get_file_metadata("report.md")
+                assert meta is not None
+                assert meta.version_vector.counters.get("device-a") == 2
+            finally:
+                await device_b.stop()
+
+    async def test_pull_restores_a_deleted_local_copy(self, tmp_path: Path) -> None:
+        config_a, sync_a = _write_config(tmp_path, device_id="device-a", base_port=19770)
+        config_b, sync_b = _write_config(tmp_path, device_id="device-b", base_port=19780)
+
+        with (
+            patch("securesync.infrastructure.networking.mdns_discovery.Zeroconf"),
+            patch("securesync.infrastructure.networking.mdns_discovery.ServiceBrowser"),
+        ):
+            device_b = await _start_device(config_b, sync_b)
+            try:
+                # Get the file onto B through a normal push first.
+                (sync_a / "report.md").write_bytes(_REPORT_BODY)
+                pushed = await sync_paths(
+                    str(config_a), ["report.md"], "127.0.0.1", 19780, direction="push"
+                )
+                assert pushed[0].transferred_count == _EXPECTED_CHUNKS
+                await _wait_for_file(sync_b / "report.md", _REPORT_BODY)
+                await _wait_for_baseline(tmp_path / "device-b" / "storage", sync_b / "report.md")
+
+                # Lose the local copy entirely, then pull it back.
+                (sync_a / "report.md").unlink()
+                pulled = await sync_paths(
+                    str(config_a), ["report.md"], "127.0.0.1", 19780, direction="pull"
+                )
+                assert pulled[0].error is None
+                assert pulled[0].direction == "pull"
+                assert pulled[0].transferred_count == _EXPECTED_CHUNKS
+                assert (sync_a / "report.md").read_bytes() == _REPORT_BODY
+
+                # The pulled copy carries the peer's version vector.
+                repo = SqliteMetadataRepository(
+                    tmp_path / "device-a" / "storage" / "metadata.db"
+                )
+                await repo.connect()
+                try:
+                    meta = await repo.get_file_metadata("report.md")
+                    assert meta is not None
+                    assert meta.version_vector.counters.get("device-a") == 1
+                finally:
+                    await repo.close()
+            finally:
+                await device_b.stop()
+
+    async def test_push_rejects_paths_outside_the_sync_root(self, tmp_path: Path) -> None:
+        config_a, sync_a = _write_config(tmp_path, device_id="device-a", base_port=19790)
+        _write_config(tmp_path, device_id="device-b", base_port=19795, with_sync_dir=False)
+
+        outside = tmp_path / "outside.txt"
+        outside.write_bytes(b"not in the sync root")
+
+        with pytest.raises(ExplicitSyncError, match="outside this device's sync directory"):
+            await sync_paths(
+                str(config_a), [str(outside)], "127.0.0.1", 19795, direction="push"
+            )
+
+    async def test_push_reports_an_unreachable_peer(self, tmp_path: Path) -> None:
+        config_a, sync_a = _write_config(tmp_path, device_id="device-a", base_port=19800)
+        _write_config(tmp_path, device_id="device-b", base_port=19805, with_sync_dir=False)
+
+        (sync_a / "report.md").write_bytes(_REPORT_BODY)
+
+        # Nothing listens on this port.
+        with pytest.raises(ExplicitSyncError, match="could not reach"):
+            await sync_paths(
+                str(config_a), ["report.md"], "127.0.0.1", 59999, direction="push"
+            )

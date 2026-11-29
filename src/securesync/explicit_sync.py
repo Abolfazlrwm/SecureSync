@@ -262,9 +262,7 @@ async def _sync_one(
         )
     except Exception as e:  # noqa: BLE001 — one bad file must not kill the batch
         logger.warning("explicit_sync_file_failed", relative_path=relative_path, error=str(e))
-        return FileSyncOutcome(
-            relative_path=relative_path, direction=direction, error=str(e)
-        )
+        return FileSyncOutcome(relative_path=relative_path, direction=direction, error=str(e))
 
 
 async def _bump_local_version(
@@ -325,6 +323,4 @@ def run_sync(
     direction: Literal["push", "pull"],
 ) -> list[FileSyncOutcome]:
     """Blocking entry point the CLI commands call."""
-    return asyncio.run(
-        sync_paths(config_path, paths, peer_host, peer_port, direction=direction)
-    )
+    return asyncio.run(sync_paths(config_path, paths, peer_host, peer_port, direction=direction))

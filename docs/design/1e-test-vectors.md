@@ -3,7 +3,7 @@
 Frozen known-answer vectors for the v3 handshake message layer. Every value
 below is deterministic: the keys come from fixed seeds and every nonce is
 fixed. The KAT in
-[`tests/unit/infrastructure/networking/test_handshake_messages.py`](../../tests/unit/infrastructure/networking/test_handshake_messages.py)
+[`tests/unit/infrastructure/networking/test_handshake_messages.py`](https://github.com/Abolfazlrwm/SecureSync/blob/main/tests/unit/infrastructure/networking/test_handshake_messages.py)
 asserts these exact bytes.
 
 The primitives themselves are anchored separately to RFC 5869 (HKDF-SHA256)
@@ -111,7 +111,7 @@ initiator signature even if the transcript bytes were identical.
 
 Derived from the fixed inputs above plus `ss = X25519(E_I_SEED, E_R_PUB)`. The
 KAT in
-[`tests/unit/infrastructure/networking/test_handshake_keys.py`](../../tests/unit/infrastructure/networking/test_handshake_keys.py)
+[`tests/unit/infrastructure/networking/test_handshake_keys.py`](https://github.com/Abolfazlrwm/SecureSync/blob/main/tests/unit/infrastructure/networking/test_handshake_keys.py)
 asserts these exact bytes.
 
 ```text

@@ -38,7 +38,7 @@ Related documents:
   and [`0019`](../adr/0019-peer-authentication-and-trust-on-first-use.md) — the
   handshake and trust-on-first-use decisions being revised.
 - [`docs/protocol.md`](../protocol.md) — the current normative wire format.
-- [`tests/security/test_handshake_replay.py`](../../tests/security/test_handshake_replay.py)
+- [`tests/security/test_handshake_replay.py`](https://github.com/Abolfazlrwm/SecureSync/blob/main/tests/security/test_handshake_replay.py)
   — the executable evidence for the gap.
 
 ---

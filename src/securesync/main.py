@@ -6,7 +6,7 @@ import signal
 import socket
 import sys
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import structlog
@@ -120,8 +120,23 @@ async def bootstrap(
     hostname = socket.gethostname()
 
     # 2. Wire dependencies — every adapter here is a real implementation.
+    #
+    # Every successfully-started service is pushed onto `stop_stack`
+    # immediately after its start returns, and the `finally` below
+    # unwinds the stack in reverse. This matters because cancellation
+    # (Ctrl+C, SIGTERM) does not politely wait for startup to finish:
+    # on a slow runner a cancel can land while services are still being
+    # brought up, and without the stack the half-wired daemon would
+    # leave ports bound and databases open. (Found on CI: a Windows
+    # runner cancelled bootstrap mid-setup and the test's identity file
+    # never appeared.)
+    stop_stack: list[Callable[[], Awaitable[None]]] = []
+    drain_task: asyncio.Task[None] | None = None
+    receive_pushes_task: asyncio.Task[None] | None = None
+
     metadata_repo = SqliteMetadataRepository(config.storage.database_path)
     await metadata_repo.connect()
+    stop_stack.append(metadata_repo.close)
     # One-off resolve() during startup bootstrap, not a hot loop — the
     # anyio/trio Path this rule wants isn't worth a new dependency here.
     storage_dir = Path(config.storage.database_path).resolve().parent  # noqa: ASYNC240
@@ -160,6 +175,7 @@ async def bootstrap(
     )
     handshake_server = HandshakeServer(handshake)
     await handshake_server.start(_LISTEN_HOST, config.network.port)
+    stop_stack.append(handshake_server.stop)
     drain_task = asyncio.create_task(_drain_inbound_handshakes(handshake_server, sessions))
 
     session_coordinator = X25519SessionCoordinator(handshake, sessions)
@@ -168,6 +184,7 @@ async def bootstrap(
         device_id, _LISTEN_HOST, config.network.transfer_port, cipher, sessions
     )
     await transport.start()
+    stop_stack.append(transport.stop)
     download_use_case = DownloadChunksUseCase(transport)
     upload_use_case = UploadChunksUseCase(transport)
 
@@ -217,7 +234,6 @@ async def bootstrap(
         received_files=recently_received,
     )
     receive_pushes_task = asyncio.create_task(receive_pushed_files_use_case.run_forever())
-
     manifest_exchange = TcpManifestExchangeTransport(
         device_id,
         _LISTEN_HOST,
@@ -229,6 +245,7 @@ async def bootstrap(
         metadata_lookup=metadata_repo,
     )
     await manifest_exchange.start()
+    stop_stack.append(manifest_exchange.stop)
 
     # The file-sync pipeline (manifest exchange + delta + transfer +
     # version-aware direction). Without it, auto-push-on-discovery
@@ -293,6 +310,7 @@ async def bootstrap(
         monitoring = MonitorDirectoriesUseCase(WatchdogFileWatcher([sync_root]))
         monitoring.register_observer(auto_sync_observer)
         await monitoring.start()
+        stop_stack.append(monitoring.stop)
     else:
         logger.info("filesystem_watch_disabled")
 
@@ -328,19 +346,17 @@ async def bootstrap(
         await orchestrator.start()
         await orchestrator.wait_until_stopped()
     finally:
-        if monitoring is not None:
+        # Unwind everything that started, newest first — including when
+        # a cancellation lands mid-startup (see the stop_stack comment
+        # at the top of the wiring section).
+        for stop in reversed(stop_stack):
             with contextlib.suppress(Exception):
-                await monitoring.stop()
-        drain_task.cancel()
-        receive_pushes_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await drain_task
-        with contextlib.suppress(asyncio.CancelledError):
-            await receive_pushes_task
-        await manifest_exchange.stop()
-        await transport.stop()
-        await handshake_server.stop()
-        await metadata_repo.close()
+                await stop()
+        for task in (drain_task, receive_pushes_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         logger.info("application_shutdown_complete")
 
 

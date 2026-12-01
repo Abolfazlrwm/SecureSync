@@ -1,0 +1,80 @@
+name: Publish to PyPI
+
+# Publishes the wheel and sdist built by the Release workflow to PyPI.
+#
+# Gated twice, on purpose:
+# 1. It never runs automatically on a tag — you either trigger it by
+#    hand (workflow_dispatch) or let it follow a published release.
+# 2. It exits cleanly when the PYPI_API_TOKEN secret is absent, so the
+#    workflow can sit in the repository without breaking anything
+#    until credentials are configured.
+#
+# To enable real publishing:
+#   1. Create an API token at https://pypi.org/manage/account/token/
+#      (scope: the securesync project only).
+#   2. Add it as the repository secret PYPI_API_TOKEN.
+#      (Settings → Secrets and variables → Actions → New repository secret.)
+#   3. Either run this workflow by hand, or let it fire on the next
+#      published release.
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Upload distributions to PyPI
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download the release's distributions
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            # workflow_dispatch has no tag ref; use the latest release.
+            TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName \
+              --jq '.[0].tagName')
+          fi
+          echo "Publishing $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "*.whl" --pattern "*.tar.gz" --dir dist
+          ls dist/
+
+      - name: Verify checksums before uploading
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ steps.release.outputs.tag }}" \
+            --repo "$GITHUB_REPOSITORY" --pattern "SHA256SUMS.txt" --dir dist --clobber
+          cd dist && sha256sum -c SHA256SUMS.txt
+
+      - name: Check for PyPI credentials
+        id: creds
+        env:
+          TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -n "$TOKEN" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "PYPI_API_TOKEN is set — publishing"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "PYPI_API_TOKEN is not configured — skipping (see the workflow header for setup)"
+          fi
+
+      - name: Publish
+        if: steps.creds.outputs.available == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true

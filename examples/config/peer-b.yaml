@@ -11,6 +11,7 @@ storage:
   database_path: "/home/securesync/metadata.db"
   chunk_repository_path: "/home/securesync/chunks"
   chunk_size: 4194304  # 4 MiB
+  watch_enabled: true  # daemon syncs files the moment they change
 
 network:
   port: 22010              # handshake server

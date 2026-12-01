@@ -79,8 +79,33 @@ sequenceDiagram
 
 ## Connection security
 
-All data-plane connections (i.e. everything beyond discovery) are TCP with
-TLS, and additionally wrapped in the application-layer AEAD scheme described
-in `docs/security.md` — this is deliberate defense in depth: TLS protects
-the transport, the application-layer encryption protects the data even if
-the TLS layer were ever misconfigured or terminated by an intermediary.
+All data-plane connections are TCP wrapped in the application-layer AEAD
+scheme described in `docs/security.md`: an X25519 handshake with
+Ed25519-signed identity exchange derives per-direction session keys, and
+every frame is AES-256-GCM or ChaCha20-Poly1305 sealed with replay
+protection. There is deliberately no TLS layer — the handshake binds each
+side's Ed25519 identity into the key derivation directly, which is what
+together with trust-on-first-use pinning (ADR-0019) makes an impostor peer
+undetectable-by-TLS-but-trusted impossible rather than merely unlikely.
+
+## What a running daemon does
+
+A `securesync daemon` instance runs three loops concurrently:
+
+1. **Discovery** (when `network.discovery_enabled` is on): announces this
+   device over mDNS and tracks peers that announce themselves. Polling
+   picks up newly online peers within ~5 seconds.
+2. **Watch** (when `storage.watch_enabled` is on, the default): monitors
+   the sync directory with debouncing. A created, modified, renamed, or
+   moved file is synced to every currently-online peer through the same
+   version-aware direction resolution that discovery pushes use — the
+   direction (push/pull/conflict) is decided by version vectors, never
+   blind overwrites. Writes the daemon itself caused (a received push or
+   pull) are echo-suppressed so they cannot be mistaken for local edits.
+3. **Serving**: inbound handshakes, manifest exchanges, and pushed chunks
+   are answered continuously, so this device is reachable even when its
+   own watcher has nothing to send.
+
+With both flags off, the daemon is a pure receiver: it still serves
+explicit `sync --peer`/`pull --peer` pushes but never looks for peers or
+files on its own.

@@ -5,12 +5,59 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- The daemon now watches its sync directory: a file you create, edit,
+  rename, or move is synced to every online peer the moment it settles,
+  through the same version-aware direction resolution peer discovery
+  uses. The whole watcher stack (watchdog adapter, debouncer, event
+  translator, monitor use case) existed and was tested before, but
+  nothing wired it into the daemon — `storage.watch_enabled: false`
+  restores the old react-only-to-discovery behavior. Files a peer
+  caused (received pushes, pulls) are echo-suppressed so the watcher
+  cannot mistake them for local edits.
+- Deletions inside the sync directory are recorded as local tombstones,
+  so a peer coming online no longer re-pushes the deleted file.
+  Propagating deletions to peers is still roadmap work.
+- The Release workflow now attaches a CycloneDX 1.5 SBOM
+  (`securesync-<version>-sbom.json`) to every GitHub release, scanned
+  from a clean install of the built wheel, and uses the version's
+  CHANGELOG section as the release notes (falling back to generated
+  notes when the changelog has no section).
+- `publish-pypi.yml`: a PyPI publishing workflow, gated — it publishes
+  only when the `PYPI_API_TOKEN` secret is configured and otherwise
+  exits cleanly, so it can sit in the repository until credentials
+  exist. See the workflow header for the exact setup steps.
+
 ### Fixed
 
 - `sync` and `pull` without `--peer` now say so in their own words —
   "sync needs a destination: add --peer HOST:PORT" — instead of Typer's
   usage box, which exits non-zero but never names the one flag the
   command cannot run without.
+- A data-loss bug in version-aware syncing, found by the new
+  watcher-driven end-to-end test: the receiving side bumped its own
+  counter into the version vector when a pushed file landed in its
+  watched sync directory, which made the sender's next edit look like a
+  concurrent change. Last-writer-wins then "resolved" the conflict by
+  overwriting the sender's fresh edit with the stale copy it had just
+  received. Received writes are now marked as peer-driven and skipped
+  by the watcher, so version vectors stay honest.
+- `securesync peers` no longer claims "No running SecureSync daemon
+  detected." unconditionally — it lists the trust store and says that
+  it does not check liveness.
+- The README's Quick Start showed `securesync sync file.txt` without
+  the required `--peer`, and `pull --from <device-id>`, which no such
+  flag exists — both now match the actual CLI.
+- networking.md claimed data-plane connections use TLS. They do not:
+  the protection is the application-layer X25519/AEAD scheme in
+  docs/security.md. The page now says so, and describes what a running
+  daemon actually does.
+
+### Removed
+
+- The unused `rich` runtime dependency (declared "for the live
+  dashboard", a feature that does not exist).
 
 ## [1.7.1] - 2026-11-29
 

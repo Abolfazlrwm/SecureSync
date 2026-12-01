@@ -8,13 +8,14 @@ the chunks that changed are sent, not the whole file. The
 [demo page](demo.md) shows a full two-device run before you install
 anything.
 
-It is a beta. The core works and is tested hard: 732 tests, 95% line
-coverage, and an end-to-end test that syncs a real file between two
-processes over real sockets on every push. That said, it is built for
+It is a beta. The core works and is tested hard: 766 tests, 95% line
+coverage, and end-to-end tests that sync real files between two
+processes over real sockets — one driving the daemon's watcher, one
+driving peer discovery — on every push. That said, it is built for
 machines on the same network, or already connected by a VPN you run
-yourself. There is no NAT traversal and no relay yet, and the filesystem
-watcher is not wired into the daemon loop, so a sync happens when you ask
-for it rather than the instant a file is saved. The
+yourself. There is no NAT traversal and no relay yet, and a deleted
+file does not propagate to peers yet (it is tombstoned locally so the
+daemon stops re-pushing it). The
 [roadmap](https://github.com/Abolfazlrwm/SecureSync/blob/main/ROADMAP.md)
 tracks all of this.
 

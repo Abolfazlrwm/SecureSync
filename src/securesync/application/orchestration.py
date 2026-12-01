@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum, unique
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from securesync.application.use_cases.transfer_chunks import (
     UploadChunksUseCase,
 )
 from securesync.domain.chunking import ChunkingStrategy
+from securesync.domain.conflict import VersionVector
 from securesync.domain.handshake import SessionCoordinator
 from securesync.domain.metadata import FileMetadata, MetadataRepository
 from securesync.domain.networking import Peer
@@ -77,6 +79,7 @@ class SyncOrchestrator:
         chunking_strategy: ChunkingStrategy | None = None,
         chunk_size: int | None = None,
         discovery_enabled: bool = True,
+        device_id: str | None = None,
     ) -> None:
         """Initialize the orchestrator.
 
@@ -112,6 +115,10 @@ class SyncOrchestrator:
                 what you want on hosts without multicast (containers,
                 CI sandboxes), where zeroconf registration can block and
                 take the whole daemon down with it.
+            device_id: This device's own identity, recorded in version
+                vectors when a watched file is synced (see
+                :meth:`sync_path_to_online_peers`). Optional because
+                version bumping only matters when pushes actually run.
         """
         self._metadata_repo = metadata_repo
         self._discovery_use_case = discovery_use_case
@@ -124,6 +131,7 @@ class SyncOrchestrator:
         self._sync_root = sync_root
         self._chunking_strategy = chunking_strategy
         self._chunk_size = chunk_size
+        self._device_id = device_id
 
         self._state = SyncState.IDLE
         self._stats = SyncStats()
@@ -150,6 +158,19 @@ class SyncOrchestrator:
         thread the same repository through as well.
         """
         return self._metadata_repo
+
+    @property
+    def discovery_use_case(self) -> DiscoverPeersUseCase:
+        """The peer-discovery use case this orchestrator was built with.
+
+        Exposed for the same reason as :attr:`metadata_repo` — the
+        composition root (and integration tests standing in for mDNS,
+        which needs real multicast) already holds the orchestrator and
+        should not have to re-wire discovery separately to mark a peer
+        as online, which is `DiscoverPeersUseCase.on_peer_discovered`'s
+        job.
+        """
+        return self._discovery_use_case
 
     @property
     def download_use_case(self) -> DownloadChunksUseCase | None:
@@ -192,6 +213,132 @@ class SyncOrchestrator:
         class's internals to wait on its lifecycle.
         """
         await self._stop_event.wait()
+
+    async def sync_path_to_online_peers(self, relative_path: str) -> int:
+        """Sync one file with every currently-online peer, right now.
+
+        This is the filesystem watcher's entry point (ADR-0006 meets
+        ADR-0023): a create/modify event inside the sync directory
+        lands here, and each online peer gets the file through the
+        same version-aware ``SyncFileUseCase.sync`` that peer
+        discovery uses — so the direction (push/pull/noop/conflict)
+        is still decided by version vectors, not blindly overwritten.
+
+        The local version vector is bumped first (when ``device_id``
+        is known) so this device's edit is causally newer than its own
+        previous state, exactly like ``explicit_sync`` does for CLI
+        pushes. Without a known ``device_id`` the push still runs; it
+        just can't claim a new local version.
+
+        Args:
+            relative_path: The changed file, relative to the sync root
+                (the identifier both sides share — ADR-0022).
+
+        Returns:
+            How many chunks crossed the network in total. Zero when
+            nothing was online or nothing needed transferring.
+        """
+        if self._sync_file_use_case is None:
+            return 0
+
+        if self._sync_root is None or self._chunking_strategy is None or self._chunk_size is None:
+            logger.warning(
+                "watch_sync_misconfigured",
+                reason="sync_file_use_case requires sync_root, chunking_strategy, and chunk_size",
+            )
+            return 0
+
+        await self._bump_local_version(relative_path)
+
+        online_peers = await self._discovery_use_case.list_online_peers()
+        if not online_peers:
+            logger.debug("watch_sync_no_online_peers", relative_path=relative_path)
+            return 0
+
+        transferred_total = 0
+        for peer in online_peers:
+            if self._session_coordinator is not None:
+                try:
+                    await self._session_coordinator.ensure_session(peer)
+                except Exception as e:
+                    self._stats.errors_encountered += 1
+                    logger.warning(
+                        "session_establishment_failed", device_id=peer.device_id, error=str(e)
+                    )
+            try:
+                result = await self._sync_file_use_case.sync(
+                    peer,
+                    self._sync_root,
+                    relative_path,
+                    self._chunking_strategy,
+                    chunk_size=self._chunk_size,
+                )
+            except Exception as e:
+                self._stats.errors_encountered += 1
+                logger.warning(
+                    "watch_sync_failed",
+                    device_id=peer.device_id,
+                    file_path=relative_path,
+                    error=str(e),
+                )
+                continue
+
+            transferred_total += result.transferred_count
+            if result.transferred_count:
+                logger.info(
+                    "watch_sync_succeeded",
+                    device_id=peer.device_id,
+                    file_path=relative_path,
+                    chunks_transferred=result.transferred_count,
+                    direction=result.direction,
+                )
+        return transferred_total
+
+    async def mark_file_deleted(self, relative_path: str) -> None:
+        """Record a local deletion as a tombstone in the metadata store.
+
+        A tombstone stops :meth:`_auto_push_known_files` from
+        resurrecting the file on the next peer discovery, and gives a
+        future delete-propagation path (not built yet — see the
+        roadmap) a record to work from. The peer's copy is untouched:
+        deletions do not propagate yet.
+
+        Args:
+            relative_path: The deleted file, relative to the sync root.
+        """
+        existing = await self._metadata_repo.get_file_metadata(relative_path)
+        counters = dict(existing.version_vector.counters) if existing is not None else {}
+        if self._device_id is not None:
+            counters[self._device_id] = counters.get(self._device_id, 0) + 1
+        await self._metadata_repo.save_file_metadata(
+            FileMetadata(
+                file_path=relative_path,
+                version_vector=VersionVector(counters),
+                last_modified=datetime.now(UTC),
+                is_deleted=True,
+            )
+        )
+        logger.info("file_marked_deleted", file_path=relative_path)
+
+    async def _bump_local_version(self, relative_path: str) -> None:
+        """Record this device's next version for ``relative_path``, if known.
+
+        Skipped when ``device_id`` is unknown — a version vector keyed
+        by nothing is worse than none (see ADR-0024's direction
+        resolver, which treats an empty vector as "no local history").
+        """
+        if self._device_id is None:
+            return
+        existing = await self._metadata_repo.get_file_metadata(relative_path)
+        counters = dict(existing.version_vector.counters) if existing is not None else {}
+        counters[self._device_id] = counters.get(self._device_id, 0) + 1
+        await self._metadata_repo.save_file_metadata(
+            FileMetadata(
+                file_path=relative_path,
+                version_vector=VersionVector(counters),
+                last_modified=datetime.now(UTC),
+            )
+        )
 
     async def pause(self) -> None:
         """Temporarily pause synchronization."""

@@ -36,7 +36,6 @@ dependencies = [
     "msgpack>=1.0",         # Compact binary payload encoding for the wire protocol
     "orjson>=3.10",         # Fast JSON for config/CLI-facing data, not the wire protocol
     "typer>=0.12",          # CLI framework (built on Click, type-hint driven)
-    "rich>=13.7",           # Terminal rendering for the live dashboard
     "pyyaml>=6.0",          # YAML configuration files
     "structlog>=24.1",      # Structured logging
     "aiosqlite>=0.20",      # Async SQLite for metadata persistence

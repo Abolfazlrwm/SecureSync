@@ -46,6 +46,7 @@ from typing import Final, Protocol
 
 import structlog
 
+from securesync.application.received_file_registry import RecentlyReceivedFiles
 from securesync.domain.chunk import ChunkCollection
 from securesync.domain.chunking import ChunkHasher, ChunkRepository
 from securesync.domain.conflict import VersionVector
@@ -146,6 +147,7 @@ class ReceivePushedFilesUseCase:
         limits: PushLimits | None = None,
         chunk_repository: ChunkRepository | None = None,
         manifest_builder: ManifestBuilder | None = None,
+        received_files: RecentlyReceivedFiles | None = None,
     ) -> None:
         """Initialize the use case.
 
@@ -176,6 +178,11 @@ class ReceivePushedFilesUseCase:
                 hashing the bytes actually on disk, so the baseline
                 matches reality even if the sender's chunk layout
                 shifted. Required together with `chunk_repository`.
+            received_files: Registry marking every path this use case
+                writes, so the local filesystem watcher can tell its
+                own echo apart from a user's edit (see
+                ``application/received_file_registry``). Optional only
+                for deployments that run no watcher.
         """
         self._transport = transport
         self._sync_root = sync_root
@@ -186,6 +193,7 @@ class ReceivePushedFilesUseCase:
         self._limits = limits or PushLimits()
         self._chunk_repository = chunk_repository
         self._manifest_builder = manifest_builder
+        self._received_files = received_files
         self._pending: dict[str, _PendingFile] = {}
 
     async def run_forever(self) -> None:
@@ -254,6 +262,12 @@ class ReceivePushedFilesUseCase:
                     f"too many files partially received ({len(self._pending)}); "
                     "refusing to start another"
                 )
+            # Record BEFORE any bytes land: the moment the partial file
+            # is committed (renamed onto the destination) the watcher
+            # fires, and it can outrun the metadata save below. The
+            # suppression must already be in place by then.
+            if self._received_files is not None:
+                self._received_files.record(incoming.relative_path)
             pending = _PendingFile(partial=self._file_reconstructor.begin_partial(destination))
             self._pending[incoming.relative_path] = pending
 
@@ -343,6 +357,11 @@ class ReceivePushedFilesUseCase:
                 last_modified=datetime.now(UTC),
             )
         )
+        if self._received_files is not None:
+            # Also re-record at finalize: a slow transfer can outlive the
+            # window recorded at the first chunk, and the rename below
+            # is what the watcher actually notices.
+            self._received_files.record(relative_path)
 
         # Record the completed file as this device's chunk baseline,
         # rebuilt from the bytes actually on disk so it stays true

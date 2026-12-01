@@ -67,6 +67,14 @@ def _write_config(tmp_path: Path, *, device_id: str, base_port: int) -> tuple[Pa
             "database_path": str(storage_dir / "metadata.db"),
             "chunk_repository_path": str(storage_dir / "chunks"),
             "chunk_size": 4 * 1024 * 1024,
+            # Deliberately off: this test drives the *discovery-triggered*
+            # push path, where the file and its version vector are set up
+            # by hand. The watcher path — a file appearing in a running
+            # daemon's sync directory — has its own end-to-end test in
+            # test_watch_triggered_sync.py, and letting the watcher run
+            # here would race the hand-written metadata with the
+            # watcher's own version bumps.
+            "watch_enabled": False,
         },
         "network": {
             "port": base_port,
@@ -156,10 +164,9 @@ class TestEndToEndSync:
             device_b = await _start_device(config_b, sync_b)
             try:
                 # Write a real file into A's sync directory, and record
-                # it in A's real metadata store -- standing in for the
-                # live filesystem watcher, which isn't wired
-                # into main.py yet; that's a separate, already-tested
-                # component (tests/integration/test_monitor_directories_integration.py).
+                # it in A's real metadata store — standing in for a
+                # local edit that happened before the peer appeared
+                # (the watcher is off in this test; see the config).
                 content = b"hello from device A, synced end to end\n"
                 (sync_a / "hello.txt").write_bytes(content)
                 assert device_a.orchestrator is not None

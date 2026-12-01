@@ -341,3 +341,196 @@ async def test_handle_peer_discovered_warns_when_auto_push_misconfigured() -> No
 
     sync_file_use_case.push.assert_not_awaited()
     await orchestrator.stop()
+
+
+# ---------------------------------------------------------------------------
+# Filesystem-watcher entry points (see AutoSyncFileObserver for the caller)
+# ---------------------------------------------------------------------------
+
+
+def _watch_orchestrator(
+    sync_file_use_case: AsyncMock | None,
+    metadata_repo: AsyncMock | None = None,
+    online_peers: list[Peer] | None = None,
+    *,
+    device_id: str | None = "watch-device",
+) -> SyncOrchestrator:
+    discovery_use_case = AsyncMock()
+    discovery_use_case.list_online_peers.return_value = online_peers or []
+    repo = metadata_repo or AsyncMock()
+    if metadata_repo is None:
+        # Default to "this file was never synced before" — the common
+        # case for a first watcher event. Tests that pass their own
+        # repo configure get_file_metadata themselves.
+        repo.get_file_metadata.return_value = None
+    return SyncOrchestrator(
+        metadata_repo=repo,
+        discovery_use_case=discovery_use_case,
+        conflict_use_case=AsyncMock(),
+        sync_file_use_case=sync_file_use_case,
+        sync_root=Path("/sync"),
+        chunking_strategy=_chunking_strategy,
+        chunk_size=4 * 1024 * 1024,
+        device_id=device_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_sync_path_to_online_peers_syncs_every_online_peer() -> None:
+    """A watched change reaches each online peer through the same sync path."""
+    peer_a = _peer("dev-a")
+    peer_b = _peer("dev-b")
+    sync_file_use_case = AsyncMock()
+    sync_file_use_case.sync.return_value = SyncFileResult(transferred_count=2, direction="push")
+    orchestrator = _watch_orchestrator(sync_file_use_case, online_peers=[peer_a, peer_b])
+
+    transferred = await orchestrator.sync_path_to_online_peers("report.md")
+
+    assert transferred == 4
+    assert sync_file_use_case.sync.await_count == 2
+    for awaited in sync_file_use_case.sync.await_args_list:
+        assert awaited.args[0] in (peer_a, peer_b)
+        assert awaited.args[2] == "report.md"
+
+
+@pytest.mark.asyncio
+async def test_sync_path_to_online_peers_bumps_the_local_version_first() -> None:
+    """The device's own counter increments so its edit is causally newer."""
+    metadata_repo = AsyncMock()
+    metadata_repo.get_file_metadata.return_value = FileMetadata(
+        "report.md", VersionVector({"watch-device": 3, "other": 1}), datetime.now(UTC)
+    )
+    sync_file_use_case = AsyncMock()
+    orchestrator = _watch_orchestrator(sync_file_use_case, metadata_repo)
+
+    await orchestrator.sync_path_to_online_peers("report.md")
+
+    metadata_repo.save_file_metadata.assert_awaited_once()
+    saved = metadata_repo.save_file_metadata.await_args.args[0]
+    assert saved.version_vector.counters == {"watch-device": 4, "other": 1}
+    assert saved.is_deleted is False
+
+
+@pytest.mark.asyncio
+async def test_sync_path_to_online_peers_without_device_id_still_syncs() -> None:
+    """No known device_id means no version bump, but the push still runs."""
+    metadata_repo = AsyncMock()
+    metadata_repo.get_file_metadata.return_value = None
+    sync_file_use_case = AsyncMock()
+    orchestrator = _watch_orchestrator(
+        sync_file_use_case, metadata_repo, online_peers=[_peer("dev-a")], device_id=None
+    )
+
+    await orchestrator.sync_path_to_online_peers("report.md")
+
+    metadata_repo.save_file_metadata.assert_not_awaited()
+    sync_file_use_case.sync.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sync_path_to_online_peers_with_no_peers_online() -> None:
+    """Nobody online: the version still bumps, nothing is transferred."""
+    metadata_repo = AsyncMock()
+    metadata_repo.get_file_metadata.return_value = None
+    sync_file_use_case = AsyncMock()
+    orchestrator = _watch_orchestrator(sync_file_use_case, metadata_repo)
+
+    transferred = await orchestrator.sync_path_to_online_peers("report.md")
+
+    assert transferred == 0
+    sync_file_use_case.sync.assert_not_awaited()
+    metadata_repo.save_file_metadata.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sync_path_to_online_peers_survives_one_failing_peer() -> None:
+    """One peer failing must not stop the others or raise."""
+    peer_a = _peer("dev-a")
+    peer_b = _peer("dev-b")
+    sync_file_use_case = AsyncMock()
+    sync_file_use_case.sync.side_effect = [OSError("refused"), SyncFileResult(1)]
+    orchestrator = _watch_orchestrator(sync_file_use_case, online_peers=[peer_a, peer_b])
+
+    transferred = await orchestrator.sync_path_to_online_peers("report.md")
+
+    assert transferred == 1
+    assert sync_file_use_case.sync.await_count == 2
+    assert orchestrator.stats.errors_encountered == 1
+
+
+@pytest.mark.asyncio
+async def test_sync_path_to_online_peers_without_sync_file_use_case() -> None:
+    """The do-nothing default must not raise when the watcher fires."""
+    orchestrator = _watch_orchestrator(None)
+
+    assert await orchestrator.sync_path_to_online_peers("report.md") == 0
+
+
+@pytest.mark.asyncio
+async def test_sync_path_to_online_peers_warns_when_misconfigured() -> None:
+    """sync_file_use_case without sync_root/strategy/chunk_size must not raise."""
+    sync_file_use_case = AsyncMock()
+    orchestrator = SyncOrchestrator(
+        metadata_repo=AsyncMock(),
+        discovery_use_case=AsyncMock(),
+        conflict_use_case=AsyncMock(),
+        sync_file_use_case=sync_file_use_case,
+    )
+
+    assert await orchestrator.sync_path_to_online_peers("report.md") == 0
+    sync_file_use_case.sync.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sync_path_to_online_peers_establishes_sessions() -> None:
+    """Each online peer gets a session before the sync runs."""
+    coordinator = AsyncMock()
+    sync_file_use_case = AsyncMock()
+    metadata_repo = AsyncMock()
+    metadata_repo.get_file_metadata.return_value = None
+    orchestrator = SyncOrchestrator(
+        metadata_repo=metadata_repo,
+        discovery_use_case=AsyncMock(),
+        conflict_use_case=AsyncMock(),
+        session_coordinator=coordinator,
+        sync_file_use_case=sync_file_use_case,
+        sync_root=Path("/sync"),
+        chunking_strategy=_chunking_strategy,
+        chunk_size=4 * 1024 * 1024,
+        device_id="watch-device",
+    )
+    orchestrator._discovery_use_case.list_online_peers.return_value = [_peer("dev-a")]
+
+    await orchestrator.sync_path_to_online_peers("report.md")
+
+    coordinator.ensure_session.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mark_file_deleted_writes_a_tombstone_bumping_the_counter() -> None:
+    metadata_repo = AsyncMock()
+    metadata_repo.get_file_metadata.return_value = FileMetadata(
+        "gone.txt", VersionVector({"watch-device": 2}), datetime.now(UTC)
+    )
+    orchestrator = _watch_orchestrator(AsyncMock(), metadata_repo)
+
+    await orchestrator.mark_file_deleted("gone.txt")
+
+    saved = metadata_repo.save_file_metadata.await_args.args[0]
+    assert saved.file_path == "gone.txt"
+    assert saved.is_deleted is True
+    assert saved.version_vector.counters == {"watch-device": 3}
+
+
+@pytest.mark.asyncio
+async def test_mark_file_deleted_for_an_unknown_file() -> None:
+    """A file never synced before still gets a tombstone with a fresh counter."""
+    metadata_repo = AsyncMock()
+    metadata_repo.get_file_metadata.return_value = None
+    orchestrator = _watch_orchestrator(AsyncMock(), metadata_repo)
+
+    await orchestrator.mark_file_deleted("never-synced.txt")
+
+    saved = metadata_repo.save_file_metadata.await_args.args[0]
+    assert saved.is_deleted is True
+    assert saved.version_vector.counters == {"watch-device": 1}

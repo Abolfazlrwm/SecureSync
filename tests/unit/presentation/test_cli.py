@@ -87,7 +87,8 @@ class TestPeersCommand:
         result = runner.invoke(app, ["peers"])
 
         assert result.exit_code == 0
-        assert "no trusted peers configured" in result.stdout
+        assert "No trust store" in result.stdout
+        assert "trust-on-first-use" in result.stdout
 
     def test_lists_trusted_peers_with_truncated_key(self, _fake_home: Path) -> None:
         storage = _fake_home / ".securesync"

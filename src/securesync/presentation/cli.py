@@ -64,22 +64,27 @@ def config(
 
 @app.command()
 def peers() -> None:
-    """List discovered peers (from the in-memory peer repository)."""
-    # This is a lightweight informational command — it reads what the
-    # background daemon would have discovered. In a future phase, this
-    # would query a running daemon via a Unix socket.
-    typer.echo("No running SecureSync daemon detected.")
-    typer.echo("Start the daemon with: securesync daemon")
-    typer.echo()
-    typer.echo("Known peers (from trusted_peers.json, no connectivity check):")
+    """List trusted peers (from trusted_peers.json, no connectivity check)."""
+    # Reads the same trust store the daemon and `sync --peer` maintain.
+    # It cannot show which peers are online right now — discovery state
+    # lives inside the running daemon process — so this is a trust
+    # listing, not a liveness check.
     storage = Path.home() / ".securesync"
     trust_file = storage / "trusted_peers.json"
-    if trust_file.exists():
-        peers = json.loads(trust_file.read_text())
-        for device_id, key_hex in peers.items():
-            typer.echo(f"  {device_id}: {key_hex[:8]}...")
-    else:
-        typer.echo("  (no trusted peers configured)")
+    if not trust_file.exists():
+        typer.echo(f"No trust store at {trust_file}.")
+        typer.echo("Trust is pinned automatically on the first successful")
+        typer.echo("sync with a peer (trust-on-first-use).")
+        raise typer.Exit(0)
+
+    peers = json.loads(trust_file.read_text())
+    if not peers:
+        typer.echo(f"{trust_file} exists but lists no peers yet.")
+        return
+
+    typer.echo(f"Trusted peers (from {trust_file}, no connectivity check):")
+    for device_id, key_hex in peers.items():
+        typer.echo(f"  {device_id}: {key_hex[:8]}...")
 
 
 @app.command()

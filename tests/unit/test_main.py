@@ -91,12 +91,18 @@ async def _run_and_stop(config_path: Path) -> None:
         patch("securesync.infrastructure.networking.mdns_discovery.Zeroconf"),
         patch("securesync.infrastructure.networking.mdns_discovery.ServiceBrowser"),
     ):
-        task = asyncio.create_task(bootstrap(str(config_path)))
-        # Give bootstrap time to reach `orchestrator.wait_until_stopped()` —
-        # everything before that point (metadata connect, identity load,
-        # all three real `.start()` calls) is synchronous-ish setup that
-        # finishes well within this window on localhost.
-        await asyncio.sleep(0.3)
+        ready = asyncio.Event()
+        task = asyncio.create_task(
+            bootstrap(str(config_path), on_ready=lambda _orchestrator: ready.set())
+        )
+        # Wait for the on_ready hook instead of a fixed sleep: startup
+        # includes spawning the watcher's observer thread, and a blind
+        # 0.3s raced on slow runners (a cancellation landing mid-setup
+        # would unwind bootstrap before the identity file was ever
+        # written). A wired bootstrap sets the event; a crashed one
+        # finishes with an exception, which task.result() surfaces.
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(ready.wait(), timeout=10)
         if task.done():
             # Re-raise with its real traceback instead of a bare
             # "assert not True" — task.exception() alone loses the

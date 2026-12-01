@@ -64,11 +64,36 @@ jobs:
           /tmp/smoke/bin/securesync --help > /dev/null
           echo "CLI entry point OK"
 
+      - name: Generate CycloneDX SBOM
+        run: |
+          python -m venv /tmp/cdx
+          /tmp/cdx/bin/pip install --disable-pip-version-check -q cyclonedx-bom
+          # The SBOM tool runs from its own venv and targets the smoke
+          # venv, which holds exactly securesync plus its runtime
+          # dependencies — so the SBOM describes what a user installs,
+          # not the tooling or the CI runner's site-packages.
+          /tmp/cdx/bin/cyclonedx-py environment /tmp/smoke/bin/python \
+            --sv 1.5 --output-reproducible \
+            -o "dist/securesync-${GITHUB_REF_NAME#v}-sbom.json"
+          python3 -c "import json,glob; f=glob.glob('dist/*-sbom.json')[0]; \
+            names=[c['name'] for c in json.load(open(f))['components']]; \
+            assert 'securesync' in names, 'securesync missing from SBOM'; \
+            assert 'cyclonedx' not in ' '.join(names), 'SBOM tool leaked into the SBOM'; \
+            print(f'SBOM OK: {len(names)} components')"
+
       - name: Generate checksums
         run: |
           cd dist
-          sha256sum -b *.whl *.tar.gz > SHA256SUMS.txt
+          sha256sum -b *.whl *.tar.gz *-sbom.json > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Extract release notes from the changelog
+        run: |
+          if python scripts/extract_release_notes.py "${GITHUB_REF_NAME#v}" > release-notes.md 2>/dev/null; then
+            echo "notes extracted from CHANGELOG.md"
+          else
+            echo "no changelog section for ${GITHUB_REF_NAME#v} — falling back to generated notes"
+          fi
 
       - name: Attach distributions to the GitHub release
         env:
@@ -76,6 +101,9 @@ jobs:
         run: |
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          elif [ -s release-notes.md ]; then
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+              --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
               --generate-notes --repo "$GITHUB_REPOSITORY"

@@ -34,6 +34,7 @@ class YamlConfigLoader:
             database_path=storage_data.get("database_path", "metadata.db"),
             chunk_repository_path=storage_data.get("chunk_repository_path", "chunks"),
             chunk_size=storage_data.get("chunk_size", 4 * 1024 * 1024),
+            watch_enabled=storage_data.get("watch_enabled", True),
         )
 
         network = NetworkConfig(

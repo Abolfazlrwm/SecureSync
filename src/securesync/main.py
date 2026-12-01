@@ -11,11 +11,14 @@ from pathlib import Path
 
 import structlog
 
+from securesync.application.observers.auto_sync_observer import AutoSyncFileObserver
 from securesync.application.orchestration import SyncOrchestrator
+from securesync.application.received_file_registry import RecentlyReceivedFiles
 from securesync.application.use_cases.calculate_chunk_hashes import CalculateChunkHashesUseCase
 from securesync.application.use_cases.chunk_file import ChunkFileUseCase
 from securesync.application.use_cases.conflict_resolution import DetectConflictUseCase
 from securesync.application.use_cases.discover_peers import DiscoverPeersUseCase
+from securesync.application.use_cases.monitor_directories import MonitorDirectoriesUseCase
 from securesync.application.use_cases.receive_pushed_files import ReceivePushedFilesUseCase
 from securesync.application.use_cases.sync_file import SyncFileUseCase
 from securesync.application.use_cases.transfer_chunks import (
@@ -38,6 +41,7 @@ from securesync.infrastructure.crypto.pyca_crypto import (
     AesGcmCipher,
     PycaKeyExchangeProvider,
 )
+from securesync.infrastructure.filesystem.watchdog_watcher import WatchdogFileWatcher
 from securesync.infrastructure.metadata.sqlite_metadata_repository import SqliteMetadataRepository
 from securesync.infrastructure.networking.file_trusted_peer_repository import (
     FileTrustedPeerRepository,
@@ -177,6 +181,18 @@ async def bootstrap(
     chunking_strategy = FixedSizeChunkingStrategy(chunk_size=config.storage.chunk_size)
     chunk_repository = FileChunkRepository(storage_dir=storage_dir / "chunks")
 
+    # The file-sync pipeline (manifest exchange + delta + transfer +
+    # version-aware direction). Without it, auto-push-on-discovery
+    # (ADR-0023/0024) is a silent no-op: `_auto_push_known_files`
+    # returns immediately whenever `sync_file_use_case` is `None`.
+    #
+    # `recently_received` is shared by the receive path, the pull
+    # direction, and the watcher wired below: writes a peer caused must
+    # not be re-synced by the watcher as if the user had made them —
+    # that echo-bump is exactly what turns the sender's next real edit
+    # into a bogus conflict (see received_file_registry's docstring).
+    recently_received = RecentlyReceivedFiles()
+
     async def _build_manifest_from_disk(path: Path) -> ChunkCollection:
         """Rebuild a completed file's manifest from its bytes on disk.
 
@@ -198,6 +214,7 @@ async def bootstrap(
         SHA256HashProvider(),
         chunk_repository=chunk_repository,
         manifest_builder=_build_manifest_from_disk,
+        received_files=recently_received,
     )
     receive_pushes_task = asyncio.create_task(receive_pushed_files_use_case.run_forever())
 
@@ -239,6 +256,7 @@ async def bootstrap(
         file_reconstructor=LocalFileReconstructor(),
         local_version_provider=_local_version,
         direction_resolver=SyncDirectionResolver(),
+        received_files=recently_received,
     )
 
     orchestrator = SyncOrchestrator(
@@ -253,7 +271,30 @@ async def bootstrap(
         chunking_strategy=chunking_strategy,
         chunk_size=config.storage.chunk_size,
         discovery_enabled=config.network.discovery_enabled,
+        device_id=device_id,
     )
+
+    # 3b. Watch the sync directory: a created or modified file is synced
+    # to every online peer the moment it settles (ADR-0006 finally meets
+    # ADR-0023). The same fixed-size strategy and chunk size are used so
+    # the manifests a watch-push builds are comparable with the ones
+    # explicit sync and peer discovery produce. Deletions become local
+    # tombstones only — propagation is roadmap work.
+    sync_root = Path(config.storage.sync_directory)
+    # One-off startup call, not a hot loop — the anyio/trio Path this
+    # rule wants isn't worth a new dependency here (same reasoning as
+    # the resolve() calls at the top of this function).
+    sync_root.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240
+    monitoring: MonitorDirectoriesUseCase | None = None
+    if config.storage.watch_enabled:
+        auto_sync_observer = AutoSyncFileObserver(
+            orchestrator, sync_root, received_files=recently_received
+        )
+        monitoring = MonitorDirectoriesUseCase(WatchdogFileWatcher([sync_root]))
+        monitoring.register_observer(auto_sync_observer)
+        await monitoring.start()
+    else:
+        logger.info("filesystem_watch_disabled")
 
     if on_ready is not None:
         on_ready(orchestrator)
@@ -287,6 +328,9 @@ async def bootstrap(
         await orchestrator.start()
         await orchestrator.wait_until_stopped()
     finally:
+        if monitoring is not None:
+            with contextlib.suppress(Exception):
+                await monitoring.stop()
         drain_task.cancel()
         receive_pushes_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

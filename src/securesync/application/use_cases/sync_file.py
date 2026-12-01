@@ -36,6 +36,7 @@ from typing import Protocol
 
 import structlog
 
+from securesync.application.received_file_registry import RecentlyReceivedFiles
 from securesync.application.use_cases.calculate_chunk_hashes import CalculateChunkHashesUseCase
 from securesync.application.use_cases.chunk_file import ChunkFileUseCase
 from securesync.application.use_cases.conflict_resolution import LastWriterWinsStrategy
@@ -88,6 +89,7 @@ class SyncFileUseCase:
         file_reconstructor: FileReconstructor,
         local_version_provider: LocalVersionProvider | None = None,
         direction_resolver: SyncDirectionResolver | None = None,
+        received_files: RecentlyReceivedFiles | None = None,
     ) -> None:
         """Initialize the use case.
 
@@ -116,6 +118,11 @@ class SyncFileUseCase:
             direction_resolver: Optional `SyncDirectionResolver`. When
                 omitted, a default stateless instance is used (the
                 service is pure, so sharing the default is safe).
+            received_files: Registry marking paths written by the pull
+                direction, so a local filesystem watcher can tell its
+                own echo apart from a user's edit (see
+                ``application/received_file_registry``). Optional; the
+                one-shot CLI runs no watcher.
         """
         self._manifest_exchange = manifest_exchange
         self._chunk_file_use_case = chunk_file_use_case
@@ -125,6 +132,7 @@ class SyncFileUseCase:
         self._file_reconstructor = file_reconstructor
         self._local_version_provider = local_version_provider
         self._direction_resolver = direction_resolver or SyncDirectionResolver()
+        self._received_files = received_files
         self._calculator = DeltaCalculator()
 
     async def push(
@@ -237,6 +245,11 @@ class SyncFileUseCase:
         download_plan = self._calculator.compute(baseline=current, current=peer_manifest)
         transferred_count = 0
         if download_plan.transfer_count > 0:
+            # Record BEFORE the first byte is written: the watcher can
+            # outrun the bookkeeping below, and its suppression must
+            # already be in place by the time the file changes on disk.
+            if self._received_files is not None:
+                self._received_files.record(relative_path)
             hashes = [
                 metadata.chunk_hash.digest
                 for metadata in download_plan.chunks_to_transfer
@@ -256,6 +269,13 @@ class SyncFileUseCase:
             else current
         )
         await asyncio.to_thread(self._chunk_repository.save, final_manifest)
+        if transferred_count and self._received_files is not None:
+            # The bytes just written came from the peer, not a local
+            # edit. Mark it so the watcher (if one runs) doesn't treat
+            # its own echo as a user edit and bump this device's
+            # counter — that bump would make the peer's next version
+            # look concurrent instead of newer (see the registry).
+            self._received_files.record(relative_path)
 
         logger.info(
             "file_pulled",

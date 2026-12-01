@@ -70,7 +70,11 @@ localhost. If a step fails, the NAS's `daemon.log` inside the
 temporary directory is kept until the script exits; the
 [troubleshooting page](troubleshooting.md) explains the log lines.
 
-One thing the demo does not show: continuous background syncing. The
-laptop pushes when the script says so; the daemon's own
-discovery-and-push loop is described in
+The daemon behind the NAS does watch its own sync directory — a file
+appearing there is pushed to every peer it knows about — but this demo
+stays on the explicit path: the laptop decides when to push. The
+watcher side is what makes the daemon a sync node rather than a dumb
+receiver; the two-device watcher run is covered by
+[tests/integration/test_watch_triggered_sync.py](https://github.com/Abolfazlrwm/SecureSync/blob/main/tests/integration/test_watch_triggered_sync.py)
+in CI, and the discovery-and-push loop is described in
 [networking.md](networking.md).

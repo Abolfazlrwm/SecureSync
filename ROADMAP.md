@@ -4,7 +4,7 @@
 
 - **Filesystem watching** - recursive monitoring of multiple directories
   (create/modify/delete/rename/move) with debouncing and async dispatch,
-  via a `watchdog` adapter behind a domain port.
+  via a `watchdog` adapter behind a domain port, wired into the daemon.
 - **Chunk engine** - streaming, bounded-memory chunking (fixed-size by
   default, 4 MiB, configurable) with SHA-256 hashing. The chunking
   strategy is a pluggable port, so content-defined chunking (FastCDC or
@@ -29,23 +29,25 @@
 - **Push receiver** - an unsolicited pushed chunk is decrypted, written at
   the right offset, and the file is finalized once complete, all without
   a manual step on the receiving side.
+- **Continuous sync** - the daemon watches its sync directory: a file
+  you create, edit, rename, or move is synced to every online peer the
+  moment it settles, and deletions are tombstoned locally so a peer's
+  next appearance does not resurrect them. Peer-driven writes (received
+  pushes and pulls) are echo-suppressed so they cannot corrupt the
+  version history.
 - **Runtime** - YAML configuration, application bootstrap, structured
   logging, graceful shutdown with signal handling, a CLI, and a Docker
   image.
-- **Verification** - an end-to-end test that runs two fully bootstrapped
-  instances over real TCP, plus property-based tests for the decoders and
-  chunking, and security tests for path traversal, replay, and handshake
-  impersonation. 732 tests, 95% coverage.
-
-## In progress
-
-- Wiring the filesystem watcher into the daemon loop so a saved file
-  syncs without an explicit `securesync sync` call.
+- **Verification** - two end-to-end tests over real TCP (one driven by
+  peer discovery, one by the filesystem watcher), plus property-based
+  tests for the decoders and chunking, and security tests for path
+  traversal, replay, and handshake impersonation. 766 tests, 95%
+  coverage.
 
 ## Next up
 
-- Wire the watcher into the daemon (above), with a debounce-to-sync
-  pipeline that reuses the existing use cases.
+- Delete propagation: tombstones exist locally; peers still need to
+  learn about deletions.
 - Compression before encryption.
 - Resumable transfers for large files and flaky links.
 - Bandwidth/rate limiting.

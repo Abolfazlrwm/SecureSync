@@ -60,8 +60,11 @@ flowchart LR
 
 ## Features
 
-- Filesystem watching (create/modify/delete/rename/move) with debouncing,
-  via watchdog behind a domain port
+- Filesystem watching wired into the daemon: a file you create, edit,
+  rename, or move inside the sync directory is synced to every online
+  peer the moment it settles — with debouncing, via watchdog behind a
+  domain port, and without re-syncing files that merely arrived from a
+  peer
 - Streaming chunking with SHA-256 content addressing, so only the chunks
   that changed since the last baseline cross the network
 - Peer discovery over mDNS
@@ -76,7 +79,7 @@ flowchart LR
   step on the receiving side
 - A `securesync` CLI (init / config / peers / sync / pull / daemon / trust)
   and YAML configuration with graceful shutdown
-- 732 tests at 95% line coverage, property-based tests for the decoders
+- 766 tests at 95% line coverage, property-based tests for the decoders
   and the chunk engine, and a security suite covering path traversal,
   replay, and handshake impersonation
 
@@ -123,20 +126,23 @@ securesync config
 # List known peers and their trust status
 securesync peers
 
-# Start the sync daemon (discovers peers, syncs automatically)
+# Start the sync daemon: discovers peers over mDNS, watches the sync
+# directory, and syncs files the moment they change or a peer appears
 securesync daemon
 ```
 
-To sync a specific file to all discovered peers right away:
+To push a specific file to a peer right now, without waiting for the
+daemon's discovery loop (the peer's port is the `network.port` from
+its `config.yaml`):
 
 ```bash
-securesync sync path/to/file.txt
+securesync sync path/to/file.txt --peer 192.168.1.20:22000
 ```
 
-To pull a file from a specific peer:
+To pull a file from a peer:
 
 ```bash
-securesync pull path/to/file.txt --from <peer-device-id>
+securesync pull path/to/file.txt --peer 192.168.1.20:22000
 ```
 
 After replacing a device or rotating keys, reset trust for it:
@@ -182,9 +188,16 @@ next, and what is deliberately out of scope.
 
 ## Known Limitations
 
-- The filesystem watcher is implemented and fully tested but is not wired
-  into the daemon yet, so a file is not synced automatically the moment
-  you save it. Use `securesync sync` for explicit syncs for now.
+- Deleting a file records a local tombstone (so the daemon stops
+  re-pushing it), but the deletion is not propagated: peers keep their
+  copy until delete propagation lands on the roadmap.
+- An edit made within ~10 seconds after a peer-driven write to the
+  *same* file is suppressed by the watcher's echo filter and syncs on
+  its next event (see docs/configuration.md's `watch_enabled`).
+- A `securesync pull` run from a one-shot CLI process on a device
+  whose daemon also watches the directory cannot be echoed-suppressed
+  (the registry lives in the daemon process); the daemon will treat
+  the pulled file as a local edit. Pushes are unaffected.
 - No compression, resumable transfers, or bandwidth limiting yet.
 - The handshake is a custom SIGMA-style protocol built on audited
   primitives from the `cryptography` library. The primitives are audited;

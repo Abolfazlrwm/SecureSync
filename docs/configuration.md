@@ -36,6 +36,12 @@ storage:
   # Chunk size in bytes; must match FixedSizeChunkingStrategy's default
   # unless you have a reason to change it.
   chunk_size: 4194304  # 4 MiB
+  # Whether the daemon watches sync_directory and syncs a file to every
+  # online peer the moment it settles (create/modify/delete/move).
+  # Default true. Set false to react only to peer discovery, like
+  # releases before 1.8 did. Deletions are recorded as local
+  # tombstones either way; they do not propagate to peers yet.
+  watch_enabled: true
 
 network:
   # Handshake server port: peers connect here to authenticate and

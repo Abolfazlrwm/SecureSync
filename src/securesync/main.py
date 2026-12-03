@@ -17,6 +17,10 @@ from securesync.application.received_file_registry import RecentlyReceivedFiles
 from securesync.application.use_cases.calculate_chunk_hashes import CalculateChunkHashesUseCase
 from securesync.application.use_cases.chunk_file import ChunkFileUseCase
 from securesync.application.use_cases.conflict_resolution import DetectConflictUseCase
+from securesync.application.use_cases.delete_propagation import (
+    PropagateDeletionUseCase,
+    RemoteDeleteApplier,
+)
 from securesync.application.use_cases.discover_peers import DiscoverPeersUseCase
 from securesync.application.use_cases.monitor_directories import MonitorDirectoriesUseCase
 from securesync.application.use_cases.receive_pushed_files import ReceivePushedFilesUseCase
@@ -234,6 +238,18 @@ async def bootstrap(
         received_files=recently_received,
     )
     receive_pushes_task = asyncio.create_task(receive_pushed_files_use_case.run_forever())
+
+    # The receiving side of delete propagation (ADR-0028): the policy
+    # that decides whether a peer's delete notification applies here.
+    # It is a plain callable so the TCP transport can take it without
+    # importing the application layer.
+    remote_delete_applier = RemoteDeleteApplier(
+        metadata_repo,
+        chunk_repository,
+        Path(config.storage.sync_directory),
+        device_id,
+        received_files=recently_received,
+    )
     manifest_exchange = TcpManifestExchangeTransport(
         device_id,
         _LISTEN_HOST,
@@ -243,6 +259,7 @@ async def bootstrap(
         chunk_repository,
         Path(config.storage.sync_directory),
         metadata_lookup=metadata_repo,
+        delete_handler=remote_delete_applier.handle_delete,
     )
     await manifest_exchange.start()
     stop_stack.append(manifest_exchange.stop)
@@ -289,14 +306,16 @@ async def bootstrap(
         chunk_size=config.storage.chunk_size,
         discovery_enabled=config.network.discovery_enabled,
         device_id=device_id,
+        chunk_repository=chunk_repository,
+        delete_propagator=PropagateDeletionUseCase(manifest_exchange, device_id),
     )
 
     # 3b. Watch the sync directory: a created or modified file is synced
     # to every online peer the moment it settles (ADR-0006 finally meets
     # ADR-0023). The same fixed-size strategy and chunk size are used so
     # the manifests a watch-push builds are comparable with the ones
-    # explicit sync and peer discovery produce. Deletions become local
-    # tombstones only — propagation is roadmap work.
+    # explicit sync and peer discovery produce. Deletions become
+    # tombstones and propagate to peers (ADR-0028).
     sync_root = Path(config.storage.sync_directory)
     # One-off startup call, not a hot loop — the anyio/trio Path this
     # rule wants isn't worth a new dependency here (same reasoning as

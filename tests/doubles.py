@@ -32,7 +32,11 @@ from securesync.domain.chunking import (
 from securesync.domain.conflict import VersionVector
 from securesync.domain.events import FileSystemEvent
 from securesync.domain.identity import IdentityKeyPair, IdentityProvider, TrustedPeerRepository
-from securesync.domain.manifest_exchange import ManifestExchangeTransport, ManifestWithVersion
+from securesync.domain.manifest_exchange import (
+    DeleteAcknowledgement,
+    ManifestExchangeTransport,
+    ManifestWithVersion,
+)
 from securesync.domain.metadata import FileMetadata, MetadataRepository
 from securesync.domain.networking import Peer
 from securesync.domain.transfer import IncomingPush, TransferTransport
@@ -269,6 +273,7 @@ class FakeChunkRepository(ChunkRepository):
         self._store: dict[Path, ChunkCollection] = {}
         self.save_calls = 0
         self.load_calls = 0
+        self.discarded: list[Path] = []
 
     def save(self, collection: ChunkCollection) -> None:
         """Record the collection, keyed by its source path."""
@@ -279,6 +284,11 @@ class FakeChunkRepository(ChunkRepository):
         """Return the previously saved collection, if any."""
         self.load_calls += 1
         return self._store.get(source_path)
+
+    def discard(self, source_path: Path) -> None:
+        """Remove the collection, if any; record the call for assertions."""
+        self.discarded.append(source_path)
+        self._store.pop(source_path, None)
 
 
 class FakeIdentityProvider(IdentityProvider):
@@ -382,6 +392,8 @@ class FakeManifestExchangeTransport(ManifestExchangeTransport):
         self.manifests: dict[tuple[str, str], ChunkCollection] = {}
         self.versions: dict[tuple[str, str], VersionVector] = {}
         self.chunks: dict[tuple[str, str], list[Chunk]] = {}
+        self.delete_calls: list[tuple[str, str, VersionVector]] = []
+        self.delete_acks: dict[str, tuple[bool, str]] = {}
 
     async def request_manifest(self, peer: Peer, relative_path: str) -> ManifestWithVersion | None:
         """Return the seeded manifest for ``(peer.device_id, relative_path)``, if any."""
@@ -390,6 +402,14 @@ class FakeManifestExchangeTransport(ManifestExchangeTransport):
             return None
         version = self.versions.get((peer.device_id, relative_path))
         return ManifestWithVersion(collection=collection, version=version)
+
+    async def notify_delete(
+        self, peer: Peer, relative_path: str, tombstone_vector: VersionVector
+    ) -> DeleteAcknowledgement:
+        """Record the call; answer with the seeded ack (default: applied)."""
+        self.delete_calls.append((peer.device_id, relative_path, tombstone_vector))
+        deleted, reason = self.delete_acks.get(peer.device_id, (True, "applied"))
+        return DeleteAcknowledgement(deleted=deleted, reason=reason)
 
     async def request_chunks(
         self, peer: Peer, relative_path: str, chunk_hashes: list[str]

@@ -46,6 +46,26 @@ class ManifestWithVersion:
     version: VersionVector | None
 
 
+@dataclass(frozen=True, slots=True)
+class DeleteAcknowledgement:
+    """A peer's answer to a delete notification (see ADR-0028).
+
+    Attributes:
+        deleted: Whether the peer applied the deletion (removing its
+            local copy and recording the tombstone). ``False`` means
+            the peer kept its copy; `reason` says why.
+        reason: A short, machine-comparable token for why the deletion
+            was applied or refused — ``"applied"``,
+            ``"already_deleted"``, ``"local_newer"``,
+            ``"concurrent_edit_kept"``, ``"unversioned_delete_refused"``,
+            ``"path_is_directory"``, ``"unsafe_path"``, or
+            ``"no_delete_handler"``.
+    """
+
+    deleted: bool
+    reason: str
+
+
 class ManifestExchangeTransport(ABC):
     """Requests a peer's chunk manifest, and specific chunks' bytes, for a file."""
 
@@ -64,6 +84,35 @@ class ManifestExchangeTransport(ABC):
         Returns:
             The peer's manifest + version vector for that file, or
             `None` if the peer doesn't have (or doesn't recognize) that file.
+
+        Raises:
+            OSError: If the peer can't be reached.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    async def notify_delete(
+        self, peer: Peer, relative_path: str, tombstone_vector: VersionVector
+    ) -> DeleteAcknowledgement:
+        """Notify `peer` that `relative_path` was deleted here (ADR-0028).
+
+        The receiver decides — not the sender. It is the side that
+        holds its own lineage for the file, so it can tell "my copy is
+        older than your delete" (apply) from "I edited the file after
+        you deleted it" (keep). The sender only knows its own tombstone
+        vector; comparing on the sender's side would need a second
+        round trip and would still reason from incomplete information.
+
+        Args:
+            peer: The peer to notify.
+            relative_path: The deleted file, as a path relative to
+                each side's own sync root — never an absolute path.
+            tombstone_vector: The sender's tombstone `VersionVector`
+                for the file. An empty vector carries no causal
+                information and is refused by receivers.
+
+        Returns:
+            The peer's :class:`DeleteAcknowledgement`.
 
         Raises:
             OSError: If the peer can't be reached.

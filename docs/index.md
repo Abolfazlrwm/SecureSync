@@ -8,14 +8,14 @@ the chunks that changed are sent, not the whole file. The
 [demo page](demo.md) shows a full two-device run before you install
 anything.
 
-It is a beta. The core works and is tested hard: 766 tests, 95% line
+It is a beta. The core works and is tested hard: 796 tests, 95% line
 coverage, and end-to-end tests that sync real files between two
 processes over real sockets — one driving the daemon's watcher, one
 driving peer discovery — on every push. That said, it is built for
 machines on the same network, or already connected by a VPN you run
-yourself. There is no NAT traversal and no relay yet, and a deleted
-file does not propagate to peers yet (it is tombstoned locally so the
-daemon stops re-pushing it). The
+yourself. There is no NAT traversal and no relay yet, conflicts are
+resolved last-writer-wins rather than merged, and tombstones of
+deleted files are never pruned. The
 [roadmap](https://github.com/Abolfazlrwm/SecureSync/blob/main/ROADMAP.md)
 tracks all of this.
 

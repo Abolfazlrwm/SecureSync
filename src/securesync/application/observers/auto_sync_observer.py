@@ -21,9 +21,14 @@ guardrails a filesystem needs but a use case does not:
   a push always reads the file's current bytes, so only the last
   event's content matters.
 
-Delete handling is local-only for now: a deletion writes a tombstone
-into the metadata store (so peer discovery does not re-push the file)
-but does not propagate to peers — see the roadmap.
+Deletions propagate (ADR-0028): a deletion writes a tombstone into
+the metadata store and — through the orchestrator's delete
+propagator — notifies every online peer. The tombstone also reaches
+peers that come online later, via the discovery-time propagation in
+``SyncOrchestrator._auto_push_known_files``. Deletion events the
+device itself caused by *applying* a peer's delete notification are
+suppressed through ``received_files`` so this device does not
+re-propagate its own echo.
 """
 
 from __future__ import annotations
@@ -167,9 +172,16 @@ class AutoSyncFileObserver:
         )
 
     async def _on_deleted(self, absolute_path: Path | None) -> None:
-        """Record one deleted file as a local tombstone."""
+        """Record one deleted file as a local tombstone (and propagate it)."""
         relative = self._relative_if_syncable(absolute_path, must_exist=False)
         if relative is None:
+            return
+        if self._received_files is not None and self._received_files.should_skip(relative):
+            # The deletion this event reports is this device applying a
+            # *peer's* delete notification (ADR-0028). Re-tombstoning
+            # it would bump the local counter over the acknowledged
+            # vector and re-broadcast the deletion to its author.
+            logger.debug("auto_sync_skipped_deleted_echo", relative_path=relative)
             return
         await self._sync_trigger.mark_file_deleted(relative)
 

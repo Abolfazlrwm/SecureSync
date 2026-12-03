@@ -40,7 +40,8 @@ storage:
   # online peer the moment it settles (create/modify/delete/move).
   # Default true. Set false to react only to peer discovery, like
   # releases before 1.8 did. Deletions are recorded as local
-  # tombstones either way; they do not propagate to peers yet.
+  # tombstones either way; deletions propagate to online peers and
+  # to peers that come online later (ADR-0028).
   watch_enabled: true
 
 network:

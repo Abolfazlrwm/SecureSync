@@ -74,12 +74,15 @@ flowchart LR
   keys; peers pin each other's Ed25519 identity on first use
 - Version vectors for conflict detection, with pluggable merge strategies
   (last-writer-wins today)
+- Deletion propagation: a file deleted on one device is removed from
+  every online peer, and from peers that come online later; an edit
+  newer than the delete always wins
 - SQLite for metadata: files, chunks, version history
 - A push receiver that reconstructs incoming files without any manual
   step on the receiving side
 - A `securesync` CLI (init / config / peers / sync / pull / daemon / trust)
   and YAML configuration with graceful shutdown
-- 766 tests at 95% line coverage, property-based tests for the decoders
+- 796 tests at 95% line coverage, property-based tests for the decoders
   and the chunk engine, and a security suite covering path traversal,
   replay, and handshake impersonation
 
@@ -188,9 +191,11 @@ next, and what is deliberately out of scope.
 
 ## Known Limitations
 
-- Deleting a file records a local tombstone (so the daemon stops
-  re-pushing it), but the deletion is not propagated: peers keep their
-  copy until delete propagation lands on the roadmap.
+- Deletions propagate to online peers (and to peers that join later),
+  but a peer that *edited* the file since before the delete reached it
+  keeps its copy — the edit wins (docs/adr/0028-delete-propagation.md).
+  Tombstones accumulate in the metadata store; a reconciliation pass
+  that prunes them is roadmap work.
 - An edit made within ~10 seconds after a peer-driven write to the
   *same* file is suppressed by the watcher's echo filter and syncs on
   its next event (see docs/configuration.md's `watch_enabled`).

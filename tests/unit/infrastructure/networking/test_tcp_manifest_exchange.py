@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from securesync.domain.chunk import ChunkAlgorithm, ChunkCollection, ChunkHash, ChunkMetadata
+from securesync.domain.conflict import VersionVector
 from securesync.domain.networking import Peer, PeerAddress, PeerCapabilities, PeerIdentity
 from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
 from securesync.infrastructure.crypto.pyca_crypto import AesGcmCipher
@@ -40,7 +41,12 @@ def _write_and_save(root: Path, relative_path: str, data: bytes, repo: FileChunk
 
 
 def _paired_transports(
-    tmp_path: Path, port_a: int, port_b: int
+    tmp_path: Path,
+    port_a: int,
+    port_b: int,
+    *,
+    delete_handler_a=None,
+    delete_handler_b=None,
 ) -> tuple[TcpManifestExchangeTransport, TcpManifestExchangeTransport, Path, Path]:
     cipher = AesGcmCipher()
     # "dev-a" is the handshake initiator, so it sends with i2r and "dev-b"
@@ -54,10 +60,24 @@ def _paired_transports(
     repo_a = FileChunkRepository(storage_dir=tmp_path / "manifests-a")
     repo_b = FileChunkRepository(storage_dir=tmp_path / "manifests-b")
     transport_a = TcpManifestExchangeTransport(
-        "dev-a", "127.0.0.1", port_a, cipher, store_a, repo_a, sync_root_a
+        "dev-a",
+        "127.0.0.1",
+        port_a,
+        cipher,
+        store_a,
+        repo_a,
+        sync_root_a,
+        delete_handler=delete_handler_a,
     )
     transport_b = TcpManifestExchangeTransport(
-        "dev-b", "127.0.0.1", port_b, cipher, store_b, repo_b, sync_root_b
+        "dev-b",
+        "127.0.0.1",
+        port_b,
+        cipher,
+        store_b,
+        repo_b,
+        sync_root_b,
+        delete_handler=delete_handler_b,
     )
     return transport_a, transport_b, sync_root_a, sync_root_b
 
@@ -151,6 +171,94 @@ class TestRequestChunks:
             ]
 
             assert len(chunks) == 1
+        finally:
+            await transport_a.stop()
+            await transport_b.stop()
+
+
+class TestNotifyDelete:
+    """Tests for delete notifications over a real socket (ADR-0028)."""
+
+    async def test_acknowledgement_round_trip_with_a_real_handler(self, tmp_path: Path) -> None:
+        received: list[tuple[str, VersionVector]] = []
+
+        async def handler(relative_path: str, tombstone_vector: VersionVector) -> tuple[bool, str]:
+            received.append((relative_path, tombstone_vector))
+            return True, "applied"
+
+        transport_a, transport_b, _, _ = _paired_transports(
+            tmp_path, 19411, 19412, delete_handler_b=handler
+        )
+        await transport_a.start()
+        await transport_b.start()
+        try:
+            ack = await transport_a.notify_delete(
+                _peer("dev-b", 19412), "gone.txt", VersionVector({"dev-a": 2})
+            )
+
+            assert ack.deleted is True
+            assert ack.reason == "applied"
+            assert received == [("gone.txt", VersionVector({"dev-a": 2}))]
+        finally:
+            await transport_a.stop()
+            await transport_b.stop()
+
+    async def test_a_transport_without_a_handler_answers_but_never_applies(
+        self, tmp_path: Path
+    ) -> None:
+        transport_a, transport_b, _, _ = _paired_transports(tmp_path, 19413, 19414)
+        await transport_a.start()
+        await transport_b.start()
+        try:
+            ack = await transport_a.notify_delete(
+                _peer("dev-b", 19414), "gone.txt", VersionVector({"dev-a": 2})
+            )
+
+            assert (ack.deleted, ack.reason) == (False, "no_delete_handler")
+        finally:
+            await transport_a.stop()
+            await transport_b.stop()
+
+    async def test_an_unsafe_path_is_refused_before_reaching_the_handler(
+        self, tmp_path: Path
+    ) -> None:
+        calls: list[str] = []
+
+        async def handler(relative_path: str, tombstone_vector: VersionVector) -> tuple[bool, str]:
+            calls.append(relative_path)
+            return True, "applied"
+
+        transport_a, transport_b, _, _ = _paired_transports(
+            tmp_path, 19415, 19416, delete_handler_b=handler
+        )
+        await transport_a.start()
+        await transport_b.start()
+        try:
+            ack = await transport_a.notify_delete(
+                _peer("dev-b", 19416), "../outside.txt", VersionVector({"dev-a": 2})
+            )
+
+            assert (ack.deleted, ack.reason) == (False, "unsafe_path")
+            assert calls == [], "the handler must never see an unsafe path"
+        finally:
+            await transport_a.stop()
+            await transport_b.stop()
+
+    async def test_a_refusal_from_the_handler_travels_back_as_an_ack(self, tmp_path: Path) -> None:
+        async def handler(relative_path: str, tombstone_vector: VersionVector) -> tuple[bool, str]:
+            return False, "concurrent_edit_kept"
+
+        transport_a, transport_b, _, _ = _paired_transports(
+            tmp_path, 19417, 19418, delete_handler_b=handler
+        )
+        await transport_a.start()
+        await transport_b.start()
+        try:
+            ack = await transport_a.notify_delete(
+                _peer("dev-b", 19418), "kept.txt", VersionVector({"dev-a": 2})
+            )
+
+            assert (ack.deleted, ack.reason) == (False, "concurrent_edit_kept")
         finally:
             await transport_a.stop()
             await transport_b.stop()

@@ -86,6 +86,24 @@ class FileChunkRepository(ChunkRepository):
                 f"Failed to load chunk manifest for {source_path}: {exc}"
             ) from exc
 
+    def discard(self, source_path: Path) -> None:
+        """See :meth:`ChunkRepository.discard`.
+
+        Raises:
+            ChunkEngineError: If the manifest exists but can't be
+                removed.
+        """
+        manifest_path = self._manifest_path(source_path)
+        if not manifest_path.exists():
+            return
+        try:
+            manifest_path.unlink()
+        except OSError as exc:
+            raise ChunkEngineError(
+                f"Failed to discard chunk manifest for {source_path}: {exc}"
+            ) from exc
+        logger.debug("chunk_manifest_discarded", source_path=str(source_path))
+
     def _manifest_path(self, source_path: Path) -> Path:
         """Return the on-disk manifest path for ``source_path``.
 

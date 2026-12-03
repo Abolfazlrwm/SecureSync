@@ -199,3 +199,23 @@ class ChunkRepository(ABC):
                 for the exact exception type it raises.
         """
         raise NotImplementedError
+
+    @abstractmethod
+    def discard(self, source_path: Path) -> None:
+        """Remove the manifest saved for ``source_path``, if any.
+
+        Used when a file is deleted (ADR-0028): a tombstoned file must
+        stop being advertised to peers, and a stale cached baseline
+        must not survive the content it describes.
+
+        Args:
+            source_path: The file path whose manifest should be
+                dropped. Removing a manifest that was never saved is a
+                no-op, not an error.
+
+        Raises:
+            OSError: Implementations propagate or wrap the underlying
+                I/O failure; see the concrete adapter's own docstring
+                for the exact exception type it raises.
+        """
+        raise NotImplementedError

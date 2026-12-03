@@ -16,12 +16,10 @@ autonomous reconstruction on B — is the real code.
 
 What this test proves that no other test does: a file written into a
 running daemon's sync directory is synced without anyone calling a
-use case by hand. That is the promise the README makes under
-"Filesystem watching"; this test is where the claim is earned.
-
-Deliberately also proves the limitation the docs state: deleting a
-file locally writes a tombstone on A but does not remove B's copy —
-delete propagation is not built yet (see ROADMAP.md).
+use case by hand, and a file deleted from it vanishes from the peer
+through the same watcher-driven path — tombstone, FILE_DELETE
+notification over real TCP with real crypto, receiver-side policy
+(ADR-0028), and reconstruction-free removal on the far end.
 """
 
 from __future__ import annotations
@@ -168,8 +166,11 @@ async def test_watched_changes_sync_to_a_running_peer(tmp_path: Path) -> None:
 
             await _poll_until(_b_has_v2, "watched.txt (v2) arriving on B")
 
-            # --- 3. The file is deleted on A: tombstone locally, but ---
-            # delete propagation does not exist yet, so B keeps its copy.
+            # --- 3. The file is deleted on A: B's copy disappears too. ---
+            # The watcher turns the deletion into a tombstone, the
+            # tombstone is propagated over the real TCP manifest
+            # exchange, and B's delete applier removes its copy (its
+            # recorded version is causally older than A's tombstone).
             (sync_a / "watched.txt").unlink()
 
             async def _a_tombstoned() -> bool:
@@ -178,9 +179,18 @@ async def test_watched_changes_sync_to_a_running_peer(tmp_path: Path) -> None:
                 return meta is not None and meta.is_deleted
 
             await _poll_until(_a_tombstoned, "A recording the deletion as a tombstone")
-            assert (
-                sync_b / "watched.txt"
-            ).exists(), "B's copy should still exist: deletions do not propagate yet"
+
+            async def _b_copy_removed() -> bool:
+                assert device_b.orchestrator is not None
+                meta = await device_b.orchestrator.metadata_repo.get_file_metadata("watched.txt")
+                return not (sync_b / "watched.txt").exists() and (
+                    meta is not None and meta.is_deleted
+                )
+
+            await _poll_until(
+                _b_copy_removed,
+                "B learning about the deletion and removing its copy",
+            )
         finally:
             await device_a.stop()
             await device_b.stop()

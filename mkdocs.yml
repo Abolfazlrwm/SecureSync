@@ -111,5 +111,6 @@ nav:
       - adr/0025-end-to-end-sync-verification.md
       - adr/0026-push-receiver.md
       - adr/0027-handshake-transcript-binding-gap.md
+      - adr/0028-delete-propagation.md
 
 strict: true

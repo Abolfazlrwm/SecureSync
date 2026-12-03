@@ -6,6 +6,7 @@ Click-compatible).
 
 Usage:
     securesync config                    # Show current configuration
+    securesync status [--files]          # This device's sync state
     securesync peers                     # List trusted peers
     securesync sync FILES --peer H:P     # Push files to a peer now
     securesync pull FILES --peer H:P     # Fetch files from a peer now
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Literal
@@ -256,6 +258,212 @@ def trust(
     del peers[device_id]
     trust_file.write_text(_json.dumps(peers, indent=2, sort_keys=True))
     typer.echo(f"Trust reset for device: {device_id}")
+
+
+def _human_size(n_bytes: int) -> str:
+    """Format a byte count as a short human string (KiB/MiB/GiB)."""
+    size = float(n_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} {unit}"
+        size /= 1024
+    return f"{size:.1f} TiB"
+
+
+def _directory_stats(path: Path) -> tuple[int, int] | None:
+    """Count files and total bytes under ``path``; ``None`` when missing."""
+    if not path.is_dir():
+        return None
+    files = 0
+    total = 0
+    for entry in path.rglob("*"):
+        if entry.is_file():
+            files += 1
+            total += entry.stat().st_size
+    return files, total
+
+
+def _open_read_only(db_path: Path) -> sqlite3.Connection:
+    """Open the metadata database in read-only URI mode, cross-platform."""
+    # resolve().as_uri() percent-encodes the path (Windows drive letters,
+    # spaces, backslashes), which plain string interpolation does not.
+    return sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def _store_stats(db_path: Path) -> dict[str, Any] | None:
+    """Read the metadata store read-only; ``None`` when it does not exist yet.
+
+    Opens the SQLite file in ``mode=ro`` so a running daemon's writes
+    are never disturbed (and a missing database is an error the caller
+    reports instead of one this command creates).
+    """
+    if not db_path.exists():
+        return None
+
+    connection = _open_read_only(db_path)
+    try:
+        total, deleted = connection.execute(
+            "SELECT COUNT(*), SUM(is_deleted) FROM files"
+        ).fetchone()
+        deleted = deleted or 0
+        chunks = connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        acks = connection.execute(
+            "SELECT COUNT(*), MIN(acked_at), MAX(acked_at) FROM tombstone_acks"
+        ).fetchone()
+        return {
+            "files_total": total,
+            "files_deleted": deleted,
+            "chunks": chunks,
+            "acks_total": acks[0],
+            "acks_oldest": acks[1],
+            "acks_newest": acks[2],
+        }
+    finally:
+        connection.close()
+
+
+def _per_file_rows(db_path: Path) -> list[tuple[str, str, int, bool]]:
+    """Every tracked file: (path, version vector JSON, chunk count, tombstoned)."""
+    connection = _open_read_only(db_path)
+    try:
+        cursor = connection.execute(
+            "SELECT f.file_path, f.version_vector, f.is_deleted, "
+            "(SELECT COUNT(*) FROM chunks c WHERE c.file_path = f.file_path) "
+            "FROM files f ORDER BY f.file_path"
+        )
+        return [
+            (path, vector, chunks, bool(deleted))
+            for path, vector, chunks, deleted in cursor.fetchall()
+        ]
+    finally:
+        connection.close()
+
+
+def _days_ago(iso_timestamp: str, now: Any) -> str:
+    """Render an ISO timestamp as a coarse age string."""
+    from datetime import datetime
+
+    try:
+        then = datetime.fromisoformat(iso_timestamp)
+    except ValueError:
+        return "?"
+    days = (now - then).total_seconds() / 86400
+    if days < 1:
+        return f"{days * 24:.1f} h ago"
+    return f"{days:.1f} days ago"
+
+
+@app.command()
+def status(
+    config_path: str = typer.Option("config.yaml", "--config", "-c", help="Path to config file"),
+    show_files: bool = typer.Option(
+        False, "--files", help="List every tracked file with its chunk count and state"
+    ),
+) -> None:
+    """Show this device's sync state: files, tombstones, storage, trusted peers.
+
+    Everything here is read from disk (the metadata database, the chunk
+    cache, the trust store) — nothing is sent over the network, and a
+    running daemon's writes are never disturbed. Which peers are
+    online *right now* lives inside the daemon process and is
+    deliberately not shown; the daemon logs peer sessions as they
+    happen. Relative paths in the config resolve against the current
+    directory, exactly as they do for the daemon.
+    """
+    config_file = Path(config_path)
+    if not config_file.exists():
+        typer.echo(f"No config file at {config_path}. Run 'securesync init' to get started.")
+        raise typer.Exit(1)
+
+    from datetime import UTC, datetime
+
+    cfg = yaml.safe_load(config_file.read_text()) or {}
+    storage = cfg.get("storage", {})
+    network = cfg.get("network", {})
+    device_id = cfg.get("device_id")
+    sync_dir = Path(storage.get("sync_directory", "."))
+    db_path = Path(storage.get("database_path", "metadata.db"))
+    chunk_dir = Path(storage.get("chunk_repository_path", "chunks"))
+
+    typer.echo(f"SecureSync status (config: {config_path})")
+    typer.echo(f"  device_id: {device_id if device_id else '(unset — generated on first run)'}")
+    typer.echo(f"  sync directory: {sync_dir}")
+
+    # Files
+    stats = _store_stats(db_path)
+    if stats is None:
+        typer.echo(f"\nMetadata store: not found at {db_path}.")
+        typer.echo("The daemon creates it on first run — start one, or run 'securesync init'.")
+    else:
+        live = stats["files_total"] - stats["files_deleted"]
+        typer.echo("\nFiles")
+        typer.echo(
+            f"  tracked: {stats['files_total']} "
+            f"({live} live, {stats['files_deleted']} tombstoned)"
+        )
+        typer.echo(f"  chunk baselines: {stats['chunks']}")
+
+        if stats["acks_total"]:
+            now = datetime.now(UTC)
+            typer.echo("\nTombstone acknowledgements (ADR-0030)")
+            typer.echo(
+                f"  recorded: {stats['acks_total']}; "
+                f"oldest {_days_ago(stats['acks_oldest'], now)}, "
+                f"newest {_days_ago(stats['acks_newest'], now)}"
+            )
+
+        if show_files:
+            rows = _per_file_rows(db_path)
+            if rows:
+                typer.echo("\nPer-file")
+                shown = rows[:50]
+                for path, vector, chunks, deleted in shown:
+                    state = "tombstoned" if deleted else "live"
+                    typer.echo(f"  {path}  chunks={chunks}  vector={vector}  {state}")
+                if len(rows) > len(shown):
+                    typer.echo(f"  ... and {len(rows) - len(shown)} more")
+
+    # Storage
+    typer.echo("\nStorage")
+    db_size = _human_size(db_path.stat().st_size) if db_path.exists() else "missing"
+    typer.echo(f"  metadata db: {db_path} ({db_size})")
+    chunk_stats = _directory_stats(chunk_dir)
+    if chunk_stats is not None:
+        typer.echo(
+            f"  chunk cache: {chunk_dir} ({chunk_stats[0]} files, {_human_size(chunk_stats[1])})"
+        )
+    else:
+        typer.echo(f"  chunk cache: {chunk_dir} (not created yet)")
+    sync_stats = _directory_stats(sync_dir)
+    if sync_stats is not None:
+        typer.echo(f"  sync dir: {sync_dir} ({sync_stats[0]} files, {_human_size(sync_stats[1])})")
+    else:
+        typer.echo(f"  sync dir: {sync_dir} (not created yet)")
+
+    # Network configuration that shaped the last transfer decisions.
+    typer.echo("\nNetwork (from config)")
+    typer.echo(
+        f"  discovery: {'enabled' if network.get('discovery_enabled', True) else 'disabled'}"
+    )
+    compression = network.get("compression_enabled", True)
+    typer.echo(f"  wire compression: {'enabled' if compression else 'disabled'}")
+    limit = network.get("bandwidth_limit_mib_s", 0.0)
+    typer.echo(
+        f"  bandwidth limit: {limit} MiB/s per direction"
+        if limit
+        else "  bandwidth limit: none (line speed)"
+    )
+
+    # Trusted peers
+    trust_file = Path.home() / ".securesync" / "trusted_peers.json"
+    if trust_file.exists():
+        peers = json.loads(trust_file.read_text())
+        typer.echo(f"\nTrusted peers: {len(peers)}")
+        for device in sorted(peers):
+            typer.echo(f"  {device}")
+        typer.echo("  (trust store only — online state lives in the running daemon)")
+    else:
+        typer.echo("\nTrusted peers: 0 (first successful sync pins a peer automatically)")
 
 
 @app.command()

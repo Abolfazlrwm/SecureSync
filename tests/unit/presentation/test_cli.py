@@ -334,3 +334,164 @@ class TestVersionAndHelp:
 
         assert result.exit_code == 0
         assert "Run 'securesync <command> --help'" in result.stdout
+
+
+class TestStatusCommand:
+    """`securesync status` reads disk state only — never the network."""
+
+    def _write_config(
+        self,
+        tmp_path: Path,
+        network: dict | None = None,
+        device_id: str | None = "status-device",
+    ) -> None:
+        config = {
+            "device_id": device_id,
+            "storage": {
+                "sync_directory": "sync",
+                "database_path": "storage/metadata.db",
+                "chunk_repository_path": "storage/chunks",
+            },
+            "network": network or {},
+        }
+        (tmp_path / "config.yaml").write_text(yaml.dump(config))
+
+    def _seed_store(self, tmp_path: Path, db_rel: str = "storage/metadata.db") -> None:
+        """Create a real metadata store with live files and a tombstone."""
+        import asyncio
+        from datetime import UTC, datetime, timedelta
+
+        from securesync.domain.conflict import VersionVector
+        from securesync.domain.metadata import FileMetadata
+        from securesync.infrastructure.metadata.sqlite_metadata_repository import (
+            SqliteMetadataRepository,
+            SqliteTombstoneAckRepository,
+        )
+
+        (tmp_path / "storage").mkdir(parents=True, exist_ok=True)
+
+        async def build() -> None:
+            db_path = str(tmp_path / db_rel)
+            metadata = SqliteMetadataRepository(db_path)
+            await metadata.connect()
+            await metadata.save_file_metadata(
+                FileMetadata(
+                    "report.md",
+                    VersionVector({"status-device": 3}),
+                    datetime.now(UTC),
+                )
+            )
+            await metadata.save_file_metadata(
+                FileMetadata(
+                    "notes.txt",
+                    VersionVector({"status-device": 1, "other": 2}),
+                    datetime.now(UTC),
+                )
+            )
+            await metadata.save_file_metadata(
+                FileMetadata(
+                    "gone.bin",
+                    VersionVector({"status-device": 2}),
+                    datetime.now(UTC) - timedelta(days=40),
+                    is_deleted=True,
+                )
+            )
+            await metadata.close()
+
+            acks = SqliteTombstoneAckRepository(db_path)
+            await acks.connect()
+            await acks.record_ack("gone.bin", "status-device", "applied")
+            await acks.record_ack("gone.bin", "peer-b", "already_deleted")
+            await acks.close()
+
+        asyncio.run(build())
+
+    def test_no_config_file_exits_with_error(self) -> None:
+        result = runner.invoke(app, ["status"])
+
+        assert result.exit_code == 1
+        assert "No config file" in result.stdout
+        assert "securesync init" in result.stdout
+
+    def test_reports_missing_store_without_creating_it(self, _fake_home: Path) -> None:
+        self._write_config(_fake_home)
+
+        result = runner.invoke(app, ["status", "-c", "config.yaml"])
+
+        assert result.exit_code == 0
+        assert "Metadata store: not found" in result.stdout
+        # Read-only: no database may be created by asking for status.
+        assert not (_fake_home / "storage" / "metadata.db").exists()
+
+    def test_summarizes_files_tombstones_storage_and_peers(self, _fake_home: Path) -> None:
+        self._write_config(_fake_home)
+        self._seed_store(_fake_home)
+        (_fake_home / "storage" / "chunks").mkdir(parents=True)
+        (_fake_home / "storage" / "chunks" / "manifest.json").write_text("{}")
+        (_fake_home / "sync").mkdir()
+        (_fake_home / "sync" / "report.md").write_bytes(b"x" * 2048)
+        trust_dir = _fake_home / ".securesync"
+        trust_dir.mkdir(exist_ok=True)
+        (trust_dir / "trusted_peers.json").write_text(
+            json.dumps({"peer-b": "ab" * 32, "peer-c": "cd" * 32})
+        )
+
+        result = runner.invoke(app, ["status", "-c", "config.yaml"])
+
+        assert result.exit_code == 0
+        assert "tracked: 3 (2 live, 1 tombstoned)" in result.stdout
+        assert "chunk baselines: 0" in result.stdout
+        assert "Tombstone acknowledgements (ADR-0030)" in result.stdout
+        assert "recorded: 2" in result.stdout
+        assert "oldest" in result.stdout and "newest" in result.stdout
+        assert "chunk cache: storage/chunks (1 files," in result.stdout
+        assert "sync dir: sync (1 files," in result.stdout
+        assert "Trusted peers: 2" in result.stdout
+        assert "online state lives in the running daemon" in result.stdout
+
+    def test_files_flag_lists_each_tracked_file(self, _fake_home: Path) -> None:
+        self._write_config(_fake_home)
+        self._seed_store(_fake_home)
+
+        result = runner.invoke(app, ["status", "-c", "config.yaml", "--files"])
+
+        assert result.exit_code == 0
+        assert "Per-file" in result.stdout
+        assert "gone.bin" in result.stdout and "tombstoned" in result.stdout
+        assert "report.md" in result.stdout and "live" in result.stdout
+        assert "notes.txt" in result.stdout
+
+    def test_without_files_flag_omits_the_per_file_table(self, _fake_home: Path) -> None:
+        self._write_config(_fake_home)
+        self._seed_store(_fake_home)
+
+        result = runner.invoke(app, ["status", "-c", "config.yaml"])
+
+        assert result.exit_code == 0
+        assert "Per-file" not in result.stdout
+
+    def test_shows_network_configuration(self, _fake_home: Path) -> None:
+        self._write_config(
+            _fake_home,
+            network={
+                "discovery_enabled": False,
+                "compression_enabled": False,
+                "bandwidth_limit_mib_s": 2.5,
+            },
+        )
+
+        result = runner.invoke(app, ["status", "-c", "config.yaml"])
+
+        assert result.exit_code == 0
+        assert "discovery: disabled" in result.stdout
+        assert "wire compression: disabled" in result.stdout
+        assert "bandwidth limit: 2.5 MiB/s per direction" in result.stdout
+
+    def test_default_network_shows_line_speed(self, _fake_home: Path) -> None:
+        self._write_config(_fake_home)
+
+        result = runner.invoke(app, ["status", "-c", "config.yaml"])
+
+        assert result.exit_code == 0
+        assert "discovery: enabled" in result.stdout
+        assert "bandwidth limit: none (line speed)" in result.stdout

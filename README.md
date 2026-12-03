@@ -91,9 +91,9 @@ flowchart LR
 - SQLite for metadata: files, chunks, version history
 - A push receiver that reconstructs incoming files without any manual
   step on the receiving side
-- A `securesync` CLI (init / config / peers / sync / pull / daemon / trust)
-  and YAML configuration with graceful shutdown
-- 874 tests at 95% line coverage, property-based tests for the decoders
+- A `securesync` CLI (init / config / status / peers / sync / pull / daemon
+  / trust) and YAML configuration with graceful shutdown
+- 881 tests at 95% line coverage, property-based tests for the decoders
   and the chunk engine, and a security suite covering path traversal,
   replay, and handshake impersonation
 

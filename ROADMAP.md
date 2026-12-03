@@ -9,6 +9,12 @@
   default, 4 MiB, configurable) with SHA-256 hashing. The chunking
   strategy is a pluggable port, so content-defined chunking (FastCDC or
   similar) can slot in later without touching callers.
+- **Wire compression** (ADR-0029) - negotiated on the manifest exchange,
+  applied per frame only when zlib actually shrinks the payload, with
+  decompression bounded so a compressed frame cannot inflate past the
+  protocol's existing message ceiling. Text-like chunks travel with
+  83–99% fewer bytes; the numbers and the CPU cost are measured in
+  `benchmarks/bench_compression.py`, not asserted.
 - **Delta sync** - content-hash comparison of a file's current chunks
   against the recorded baseline, so only changed chunks are transferred.
 - **Peer discovery** - mDNS via zeroconf, with online/offline tracking.
@@ -43,7 +49,7 @@
   peer discovery, one by the filesystem watcher — the latter now also
   proves a deletion propagating to the peer), plus property-based
   tests for the decoders and chunking, and security tests for path
-  traversal, replay, and handshake impersonation. 796 tests, 95%
+  traversal, replay, and handshake impersonation. 828 tests, 95%
   coverage.
 
 ## Next up
@@ -51,7 +57,6 @@
 - Tombstone reconciliation: tombstones persist in the metadata store
   forever; a periodic pass could prune ones every peer has
   acknowledged. Correctness is unaffected; storage is the only cost.
-- Compression before encryption.
 - Resumable transfers for large files and flaky links.
 - Bandwidth/rate limiting.
 - Per-peer and per-file statistics in the CLI dashboard.

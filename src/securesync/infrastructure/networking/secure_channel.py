@@ -23,7 +23,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from securesync.core.protocol import Packet, PacketType, make_header
+from securesync.core.protocol import (
+    PACKET_FLAG_COMPRESSED,
+    Packet,
+    PacketType,
+    make_header,
+)
 from securesync.domain.crypto import AeadCipher
 from securesync.infrastructure.networking.replay_protection import (
     DEFAULT_TIMESTAMP_SKEW_MS,
@@ -89,6 +94,14 @@ class SecureChannel:
         counter and the inner header's ``message_id``, so the receiver can
         recompute the expected nonce.
 
+        When the session's peer announced it can decompress (ADR-0029), the
+        inner header is built with :data:`PACKET_FLAG_COMPRESSED` and
+        ``Packet.encode`` compresses the payload adaptively — a frame whose
+        payload does not actually shrink travels raw with the flag cleared,
+        and the receiver keys its decompression off the frame itself, not
+        this decision. Sessions whose peer never announced (v1.8.0 peers)
+        produce bytes identical to the pre-0029 wire format.
+
         Args:
             session: The session to send under. Must be confirmed.
             packet_type: The packet type (plaintext, and bound by the AAD).
@@ -102,7 +115,11 @@ class SecureChannel:
                 must open a new session.
         """
         counter = session.allocate_counter()
-        header = make_header(packet_type, message_id=counter)
+        header = make_header(
+            packet_type,
+            message_id=counter,
+            flags=PACKET_FLAG_COMPRESSED if session.peer_compression else 0,
+        )
         framed = Packet(header=header, payload=payload).encode()
 
         direction = outgoing_direction(session.role)

@@ -84,6 +84,7 @@ protocol and peer-authorization model are responsible for.
 | **Tampering** | Attacker modifies a packet in transit | Same AEAD guarantee as above — GCM/Poly1305 tags cover the entire ciphertext; the plaintext frame header is authenticated through the AAD, so editing `direction`, `packet_type` or `session_id` breaks verification |
 | **Spoofing** | Attacker claims to be a device it isn't | Peer authentication step (Ed25519 signature over a fresh challenge, bound to the handshake salt) required before any file data is exchanged |
 | **Denial of service (DoS)** | Attacker floods a peer with connection attempts or oversized packets | `payload_length` is validated against a maximum before allocating a receive buffer; per-message read timeouts; a cap on concurrent inbound connections; a bounded inbound queue; and a **per-source-IP handshake rate limit applied before any X25519/Ed25519 work** |
+| **Decompression bomb (ADR-0029)** | A peer sends a small compressed frame that inflates to gigabytes | Decompression is streamed with a hard ceiling (`MAX_DECOMPRESSED_PAYLOAD`, 128 MiB): anything that expands past the ceiling, fails to terminate within it, or carries trailing bytes is refused as `PayloadDecompressionError` before msgpack ever sees the bytes |
 | **Session-state exhaustion** | Attacker replays hellos to evict healthy sessions | Sessions are capped per peer (8) and per unconfirmed session (4), unconfirmed sessions are evicted oldest-created-first, and a replayed hello cannot downgrade or reset an already-confirmed session |
 | **Unauthorized peers** | A technically-valid device tries to sync without the user's consent | New device fingerprints require **explicit user authorization** (CLI prompt / config entry) before any manifest or chunk data is exchanged — trust is opt-in, never automatic |
 
@@ -94,6 +95,18 @@ metadata**: they are authenticated by the AEAD tag (through the AAD) but not
 confidential. A passive observer learns which session and packet type a frame
 belongs to and can count frames per session. File names, paths and contents
 remain inside the encrypted payload.
+
+**Compression (ADR-0029) adds one observable: frame length now also reflects
+how well the payload compresses.** This is the standard compress-then-encrypt
+tradeoff — the same one TLS with `Content-Encoding` and every compressed VPN
+tunnel make — and its exploitation (CRIME-style probing) needs an attacker who
+both influences the compressed plaintext and observes lengths, which here
+means a *trusted, authenticated* peer (the handshake and TOFU already gate
+everything else). The countermeasure is built in: `network.compression_enabled:
+false` sends the exact pre-compression wire format in both directions. Frame
+lengths never made confidentiality promises — chunk-sized frames already
+bound file sizes from outside — but deployments where even compressibility
+must not leak should disable compression.
 
 ### Deferred to item 1e
 

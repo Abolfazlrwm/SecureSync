@@ -22,6 +22,29 @@ HEADER_SIZE: Final = 32
 #: v1 and v2 peers cannot interoperate; see docs/protocol.md.
 CURRENT_VERSION: Final = 2
 
+#: Header ``flags`` bit: the payload following the header is zlib-compressed
+#: msgpack rather than raw msgpack (ADR-0029). The flag lives inside the AEAD-
+#: encrypted inner header, so an attacker cannot flip it without breaking
+#: authentication, and it is *self-describing*: the receiver decides whether to
+#: decompress from the frame itself, never from session state, which makes the
+#: feature immune to cross-connection ordering races.
+PACKET_FLAG_COMPRESSED: Final = 0x01
+#: zlib level used when a frame is compressed (ADR-0029). Level 1 over level 6:
+#: at 4 MiB chunk sizes the CPU cost of higher levels starts competing with
+#: the LAN itself (~300+ MB/s for level 1 versus ~30-100 MB/s for level 6),
+#: while the size difference on real payloads is small. Measured, not guessed:
+#: see ``benchmarks/bench_compression.py``.
+ZLIB_COMPRESSION_LEVEL: Final = 1
+#: Ceiling on the *decompressed* size of one packet payload. Compression turns
+#: a length-checked wire message (``message_io.MAX_MESSAGE_SIZE``) into an
+#: amplification vector: a small frame can announce honest wire bytes and still
+#: expand to gigabytes — a zlib bomb. ``Packet.decode`` refuses any payload
+#: that claims more than this many decompressed bytes, which also keeps the
+#: memory ceiling of the pre-compression protocol unchanged. Duplicated as a
+#: plain literal rather than imported from ``message_io`` to keep the import
+#: direction one-way (message_io imports protocol for its error types).
+MAX_DECOMPRESSED_PAYLOAD: Final = 128 * 1024 * 1024
+
 
 @unique
 class PacketType(IntEnum):
@@ -50,6 +73,18 @@ class InvalidHeaderError(ProtocolError):
 
 class PayloadIntegrityError(ProtocolError):
     """Raised when a decoded payload's CRC32 doesn't match its header."""
+
+
+class PayloadDecompressionError(ProtocolError):
+    """Raised when a compressed payload cannot be decompressed.
+
+    Two distinct causes share this error: genuinely corrupt bytes (a peer
+    bug — CRC can't catch a compressor/decompressor mismatch) and a
+    decompression-bomb attempt (a frame that expands past
+    :data:`MAX_DECOMPRESSED_PAYLOAD`). Either way the packet is not
+    decoded; callers treat it exactly like any other malformed wire
+    message.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,12 +166,39 @@ class Packet:
         is corrected automatically, so callers never need to compute
         either field themselves.
 
+        When the header carries :data:`PACKET_FLAG_COMPRESSED`, the
+        msgpack payload is zlib-compressed *before* the CRC is computed —
+        the CRC protects the bytes as they travel, and the receiver
+        inflates only after that check passes (ADR-0029). The compression
+        is adaptive per frame: if compressing does not actually shrink
+        the payload (random bytes grow slightly under zlib), the flag is
+        cleared and the raw msgpack bytes are sent instead, so an
+        incompressible payload costs nothing but the failed attempt.
+        Whether to *try* at all is the sender's policy decision —
+        ``SecureChannel.seal`` sets the flag only on sessions whose peer
+        announced it can decompress, which is what keeps v1.8.0 peers
+        (whose ``Packet.decode`` ignores ``flags``) out of trouble.
+
         Returns:
-            The encoded header (32 bytes) followed by the msgpack-encoded payload.
+            The encoded header (32 bytes) followed by the payload —
+            compressed when the flag survived, raw msgpack otherwise.
         """
-        payload_bytes: bytes = msgpack.packb(self.payload)
+        msgpack_bytes: bytes = msgpack.packb(self.payload)
+        flags = self.header.flags
+        compressed: bytes | None = None
+        if flags & PACKET_FLAG_COMPRESSED:
+            candidate = zlib.compress(msgpack_bytes, ZLIB_COMPRESSION_LEVEL)
+            if len(candidate) < len(msgpack_bytes):
+                compressed = candidate
+            else:
+                # Not worth the wire bytes — send raw and clear the flag so
+                # the frame stays self-describing (no flag without
+                # compressed bytes, no compressed bytes without the flag).
+                flags &= ~PACKET_FLAG_COMPRESSED
+        payload_bytes: bytes = compressed if compressed is not None else msgpack_bytes
         header = replace(
             self.header,
+            flags=flags,
             payload_length=len(payload_bytes),
             crc32=zlib.crc32(payload_bytes),
         )
@@ -157,6 +219,9 @@ class Packet:
             PayloadIntegrityError: If the payload's CRC32 doesn't
                 match the header, or its length doesn't match
                 ``header.payload_length``.
+            PayloadDecompressionError: If the payload claims to be
+                compressed but is not valid zlib, or decompresses past
+                :data:`MAX_DECOMPRESSED_PAYLOAD` (a zlib bomb).
         """
         header = PacketHeader.unpack(data[:HEADER_SIZE])
         payload_bytes = data[HEADER_SIZE : HEADER_SIZE + header.payload_length]
@@ -168,8 +233,52 @@ class Packet:
         if zlib.crc32(payload_bytes) != header.crc32:
             raise PayloadIntegrityError("payload CRC32 does not match header")
 
+        if header.flags & PACKET_FLAG_COMPRESSED:
+            payload_bytes = _inflate_bounded(payload_bytes)
+
         payload: dict[str, Any] = msgpack.unpackb(payload_bytes, raw=False)
         return cls(header=header, payload=payload)
+
+
+def _inflate_bounded(payload_bytes: bytes) -> bytes:
+    """Decompress one compressed payload, refusing to inflate a bomb.
+
+    zlib offers no output-size bound up front, so the decompression is
+    streamed with ``decompressobj`` and cut off at
+    :data:`MAX_DECOMPRESSED_PAYLOAD`: the moment the expanded output
+    would exceed the ceiling — or the stream fails to terminate cleanly
+    within it — the packet is rejected. A 4-byte length prefix can
+    honestly describe 128 MiB of wire bytes that expand to terabytes;
+    this bound is what keeps that from becoming a memory-exhaustion
+    vector (ADR-0029).
+
+    Raises:
+        PayloadDecompressionError: On malformed zlib data, on trailing
+            bytes after the stream ends, or when the decompressed size
+            exceeds the ceiling.
+    """
+    inflater = zlib.decompressobj()
+    try:
+        expanded = inflater.decompress(payload_bytes, MAX_DECOMPRESSED_PAYLOAD)
+    except zlib.error as exc:
+        raise PayloadDecompressionError(f"payload is not valid zlib data: {exc}") from exc
+
+    if len(expanded) > MAX_DECOMPRESSED_PAYLOAD:
+        raise PayloadDecompressionError(
+            f"decompressed payload exceeds {MAX_DECOMPRESSED_PAYLOAD} bytes — refused"
+        )
+    if not inflater.eof:
+        # Either the ceiling cut the stream short (a bomb, or a payload
+        # larger than we are ever willing to hold) or the peer truncated
+        # the stream. Both are refusal-worthy: a legitimate sender never
+        # needs a payload past the ceiling, and accepting a truncated one
+        # would hand msgpack garbage that fails far less diagnosably.
+        raise PayloadDecompressionError(
+            "compressed payload did not decompress within the size ceiling"
+        )
+    if inflater.unused_data:
+        raise PayloadDecompressionError("trailing bytes after the zlib stream")
+    return expanded
 
 
 def make_header(packet_type: PacketType, message_id: int, *, flags: int = 0) -> PacketHeader:

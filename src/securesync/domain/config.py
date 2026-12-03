@@ -24,6 +24,14 @@ class NetworkConfig:
     mDNS_service_type: str = "_securesync._tcp.local."
     transfer_port: int = 8082
     manifest_port: int = 8083
+    # Wire compression (ADR-0029): peer-negotiated, adaptive zlib on the
+    # manifest-exchange payloads and, through the shared session state, on
+    # chunk pushes. Opt-out rather than opt-in — compressible content is the
+    # common case and the negotiation degrades gracefully to the exact v1.8.0
+    # wire format against older peers. Set `false` when bandwidth is not the
+    # constraint (fast LAN, slow CPU) or when frame lengths must not correlate
+    # with content compressibility; see docs/security.md for that tradeoff.
+    compression_enabled: bool = True
 
 
 @dataclass(frozen=True, slots=True)

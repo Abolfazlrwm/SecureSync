@@ -33,6 +33,7 @@ class PacketType(IntEnum):
     FILE_MANIFEST = 0x10
     CHUNK_REQUEST = 0x11
     CHUNK_DATA = 0x12
+    FILE_DELETE = 0x13
     HEARTBEAT = 0x20
     PEER_LIST = 0x21
     ERROR = 0xF0

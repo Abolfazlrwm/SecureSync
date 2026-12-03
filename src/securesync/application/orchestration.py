@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum, unique
 from pathlib import Path
+from typing import Protocol
 
 import structlog
 
@@ -18,7 +19,7 @@ from securesync.application.use_cases.transfer_chunks import (
     DownloadChunksUseCase,
     UploadChunksUseCase,
 )
-from securesync.domain.chunking import ChunkingStrategy
+from securesync.domain.chunking import ChunkingStrategy, ChunkRepository
 from securesync.domain.conflict import VersionVector
 from securesync.domain.handshake import SessionCoordinator
 from securesync.domain.metadata import FileMetadata, MetadataRepository
@@ -51,6 +52,22 @@ class SyncStats:
     errors_encountered: int = 0
 
 
+class DeletePropagator(Protocol):
+    """Notifies peers that a locally deleted file is gone (ADR-0028).
+
+    A structural type (:class:`~typing.Protocol`), like the other
+    collaborator seams here: the real implementation is
+    :class:`~securesync.application.use_cases.delete_propagation.
+    PropagateDeletionUseCase`; tests supply a fake.
+    """
+
+    async def propagate(
+        self, relative_path: str, tombstone_vector: VersionVector, peers: list[Peer]
+    ) -> int:
+        """Notify ``peers`` of the deletion; return how many applied it."""
+        ...
+
+
 class SyncOrchestrator:
     """The central coordinator for SecureSync's operations.
 
@@ -80,6 +97,8 @@ class SyncOrchestrator:
         chunk_size: int | None = None,
         discovery_enabled: bool = True,
         device_id: str | None = None,
+        chunk_repository: ChunkRepository | None = None,
+        delete_propagator: DeletePropagator | None = None,
     ) -> None:
         """Initialize the orchestrator.
 
@@ -119,6 +138,13 @@ class SyncOrchestrator:
                 vectors when a watched file is synced (see
                 :meth:`sync_path_to_online_peers`). Optional because
                 version bumping only matters when pushes actually run.
+            chunk_repository: The chunk-baseline store. When provided,
+                :meth:`mark_file_deleted` also drops the deleted
+                file's cached manifest, so this device stops serving
+                content its own lineage says is gone (ADR-0028).
+            delete_propagator: Notifies peers of deletions (ADR-0028).
+                When ``None``, deletions stay local tombstones —
+                peers keep their copies, the pre-propagation behavior.
         """
         self._metadata_repo = metadata_repo
         self._discovery_use_case = discovery_use_case
@@ -132,6 +158,8 @@ class SyncOrchestrator:
         self._chunking_strategy = chunking_strategy
         self._chunk_size = chunk_size
         self._device_id = device_id
+        self._chunk_repository = chunk_repository
+        self._delete_propagator = delete_propagator
 
         self._state = SyncState.IDLE
         self._stats = SyncStats()
@@ -295,13 +323,26 @@ class SyncOrchestrator:
         return transferred_total
 
     async def mark_file_deleted(self, relative_path: str) -> None:
-        """Record a local deletion as a tombstone in the metadata store.
+        """Record a local deletion, stop serving it, and tell peers (ADR-0028).
 
-        A tombstone stops :meth:`_auto_push_known_files` from
-        resurrecting the file on the next peer discovery, and gives a
-        future delete-propagation path (not built yet — see the
-        roadmap) a record to work from. The peer's copy is untouched:
-        deletions do not propagate yet.
+        Three things happen, in order:
+
+        1. The tombstone is written into the metadata store with the
+           local counter bumped, which stops
+           :meth:`_auto_push_known_files` from resurrecting the file
+           and gives the deletion a causal claim to send.
+        2. The file's cached chunk manifest is discarded, so this
+           device stops advertising content its own lineage says is
+           gone — before the propagation step, so the window in which
+           a peer could re-download the deleted file from the stale
+           manifest is as short as the code allows.
+        3. Every currently-online peer is notified through the
+           `delete_propagator` (when one is wired). The receiver
+           decides whether to apply; refusals and unreachable peers
+           are logged, never raised. Peers that come online *later*
+           learn about the deletion through
+           :meth:`_auto_push_known_files`, which propagates
+           tombstones alongside content.
 
         Args:
             relative_path: The deleted file, relative to the sync root.
@@ -310,15 +351,42 @@ class SyncOrchestrator:
         counters = dict(existing.version_vector.counters) if existing is not None else {}
         if self._device_id is not None:
             counters[self._device_id] = counters.get(self._device_id, 0) + 1
+        tombstone_vector = VersionVector(counters)
         await self._metadata_repo.save_file_metadata(
             FileMetadata(
                 file_path=relative_path,
-                version_vector=VersionVector(counters),
+                version_vector=tombstone_vector,
                 last_modified=datetime.now(UTC),
                 is_deleted=True,
             )
         )
         logger.info("file_marked_deleted", file_path=relative_path)
+
+        if self._chunk_repository is not None and self._sync_root is not None:
+            try:
+                await asyncio.to_thread(
+                    self._chunk_repository.discard, self._sync_root / relative_path
+                )
+            except Exception as e:  # noqa: BLE001 — a stale baseline must not break the deletion
+                logger.warning(
+                    "delete_cache_discard_failed", relative_path=relative_path, error=str(e)
+                )
+
+        if self._delete_propagator is None:
+            return
+        online_peers = await self._discovery_use_case.list_online_peers()
+        if not online_peers:
+            logger.debug("delete_propagation_no_online_peers", relative_path=relative_path)
+            return
+        applied = await self._delete_propagator.propagate(
+            relative_path, tombstone_vector, online_peers
+        )
+        logger.info(
+            "delete_propagation_finished",
+            relative_path=relative_path,
+            peers_notified=len(online_peers),
+            peers_applied=applied,
+        )
 
     async def _bump_local_version(self, relative_path: str) -> None:
         """Record this device's next version for ``relative_path``, if known.
@@ -446,9 +514,12 @@ class SyncOrchestrator:
     async def _auto_push_known_files(self, peer: Peer, local_files: list[FileMetadata]) -> None:
         """Push each non-deleted file in `local_files` to `peer`, best-effort.
 
-        One file failing (e.g. it was deleted from disk after
-        `_metadata_repo` last recorded it) is logged and skipped
-        rather than aborting the rest of the batch.
+        Tombstoned files are not pushed (that would resurrect them) —
+        instead their deletion is *propagated* to the peer (ADR-0028),
+        so a device that comes online after the deletion happened
+        learns about it too. One file failing (e.g. it was deleted
+        from disk after `_metadata_repo` last recorded it) is logged
+        and skipped rather than aborting the rest of the batch.
         """
         if self._sync_file_use_case is None:
             return
@@ -460,6 +531,22 @@ class SyncOrchestrator:
                 reason="sync_file_use_case requires sync_root, chunking_strategy, and chunk_size",
             )
             return
+
+        tombstones = [f for f in local_files if f.is_deleted]
+        if tombstones and self._delete_propagator is not None:
+            for file_metadata in tombstones:
+                try:
+                    await self._delete_propagator.propagate(
+                        file_metadata.file_path, file_metadata.version_vector, [peer]
+                    )
+                except Exception as e:  # noqa: BLE001 — one tombstone must not stop the batch
+                    self._stats.errors_encountered += 1
+                    logger.warning(
+                        "tombstone_propagation_failed",
+                        device_id=peer.device_id,
+                        file_path=file_metadata.file_path,
+                        error=str(e),
+                    )
 
         for file_metadata in local_files:
             if file_metadata.is_deleted:

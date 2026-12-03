@@ -32,6 +32,7 @@ gets a new ADR that says so and links back, rather than editing history).
 | [0025](0025-end-to-end-sync-verification.md) | End-to-End Sync Verification | Accepted |
 | [0026](0026-push-receiver.md) | Push Receiver | Accepted |
 | [0027](0027-handshake-transcript-binding-gap.md) | The Handshake Is Not Transcript-Bound — a Disclosed Gap for Item 1e | Accepted |
+| [0028](0028-delete-propagation.md) | Delete Propagation — the Receiver Decides | Accepted |
 
 ## Template for new ADRs
 

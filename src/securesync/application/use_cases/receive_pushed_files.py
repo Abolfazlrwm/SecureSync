@@ -334,11 +334,39 @@ class ReceivePushedFilesUseCase:
             )
 
     async def _finalize(self, relative_path: str, destination: Path, pending: _PendingFile) -> None:
-        """Commit the assembled file atomically, then record its metadata and baseline."""
+        """Commit the assembled file atomically, then record its metadata and baseline.
+
+        A push for a locally tombstoned file is refused (ADR-0028):
+        this device has recorded that the file was deleted, and the
+        arriving content's version vector does not prove it is newer
+        than that deletion. Committing it would resurrect the file
+        behind the tombstone's back — the deletion would be lost on
+        this device while every other peer still honors it. Content
+        whose vector strictly dominates the tombstone (an edit made
+        causally *after* the delete) is accepted, and the tombstone is
+        cleared by the metadata save below.
+        """
+        existing = await self._metadata_repo.get_file_metadata(relative_path)
+        if (
+            existing is not None
+            and existing.is_deleted
+            and not self._beats_tombstone(pending.version_vector, existing.version_vector)
+        ):
+            self._file_reconstructor.abort_partial(pending.partial)
+            self._pending.pop(relative_path, None)
+            logger.warning(
+                "push_refused_tombstoned_file",
+                relative_path=relative_path,
+                incoming_version=(
+                    pending.version_vector.counters if pending.version_vector else None
+                ),
+                tombstone_version=existing.version_vector.counters,
+            )
+            return
+
         self._file_reconstructor.commit_partial(destination, pending.partial)
         self._pending.pop(relative_path, None)
 
-        existing = await self._metadata_repo.get_file_metadata(relative_path)
         version = pending.version_vector
         if version is None:
             # No version vector arrived with any chunk (legacy sender)
@@ -383,6 +411,19 @@ class ReceivePushedFilesUseCase:
                 )
 
         logger.info("push_received_and_reconstructed", relative_path=relative_path)
+
+    @staticmethod
+    def _beats_tombstone(incoming: VersionVector | None, tombstone: VersionVector) -> bool:
+        """Whether arriving content is causally newer than a local tombstone.
+
+        Strictly dominates: an edit made after the delete was seen.
+        Equal or concurrent (and ``None``, i.e. a sender that sent no
+        vector at all) does not beat the tombstone — a deletion is
+        only overridden by proof of newer work, never by ambiguity.
+        """
+        if incoming is None:
+            return False
+        return tombstone <= incoming and incoming != tombstone
 
     async def _sweep_expired_partials(self) -> None:
         """Periodically discard partial files whose transfer has stalled."""

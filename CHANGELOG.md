@@ -5,6 +5,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Deletion propagation (ADR-0028): deleting a watched file now removes
+  it from every online peer, and from peers that come online later —
+  the tombstone is propagated at discovery time as well. The receiving
+  side decides, from its own lineage: an edit newer than (or concurrent
+  with) the delete is kept, a lineage-less notification is refused, and
+  a directory is never deleted. The three resurrection back doors are
+  closed alongside it — the deleting device stops serving the deleted
+  file's stale manifest, its push receiver refuses stale content for a
+  tombstoned file (unless the content's vector strictly dominates the
+  tombstone), and applied peer deletions are echo-suppressed so a
+  device never re-broadcasts a deletion it just obeyed. The wire gains
+  one authenticated message (`FILE_DELETE`, 0x13) with an explicit
+  acknowledgement; peers without a delete handler answer
+  `no_delete_handler` and are skipped.
+
 ### Fixed
 
 - The Release workflow creates GitHub releases with an explicit title.

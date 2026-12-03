@@ -17,6 +17,7 @@ from securesync.domain.networking import (
     PeerIdentity,
     PeerStatus,
 )
+from tests.doubles import FakeChunkRepository
 
 
 def _peer(device_id: str = "dev-1") -> Peer:
@@ -225,6 +226,7 @@ async def test_handle_peer_discovered_works_without_a_session_coordinator() -> N
 def _orchestrator_with_auto_push(
     sync_file_use_case: AsyncMock,
     metadata_repo: AsyncMock | None = None,
+    delete_propagator: AsyncMock | None = None,
 ) -> SyncOrchestrator:
     return SyncOrchestrator(
         metadata_repo=metadata_repo or AsyncMock(),
@@ -234,6 +236,7 @@ def _orchestrator_with_auto_push(
         sync_root=Path("/sync"),
         chunking_strategy=_chunking_strategy,
         chunk_size=4 * 1024 * 1024,
+        delete_propagator=delete_propagator,
     )
 
 
@@ -354,6 +357,8 @@ def _watch_orchestrator(
     online_peers: list[Peer] | None = None,
     *,
     device_id: str | None = "watch-device",
+    chunk_repository: FakeChunkRepository | None = None,
+    delete_propagator: AsyncMock | None = None,
 ) -> SyncOrchestrator:
     discovery_use_case = AsyncMock()
     discovery_use_case.list_online_peers.return_value = online_peers or []
@@ -372,6 +377,8 @@ def _watch_orchestrator(
         chunking_strategy=_chunking_strategy,
         chunk_size=4 * 1024 * 1024,
         device_id=device_id,
+        chunk_repository=chunk_repository,
+        delete_propagator=delete_propagator,
     )
 
 
@@ -534,3 +541,137 @@ async def test_mark_file_deleted_for_an_unknown_file() -> None:
     saved = metadata_repo.save_file_metadata.await_args.args[0]
     assert saved.is_deleted is True
     assert saved.version_vector.counters == {"watch-device": 1}
+
+
+@pytest.mark.asyncio
+async def test_mark_file_deleted_discards_the_stale_chunk_cache() -> None:
+    """A tombstoned file must stop being served: its baseline goes (ADR-0028)."""
+    metadata_repo = AsyncMock()
+    metadata_repo.get_file_metadata.return_value = None
+    chunk_repository = FakeChunkRepository()
+    orchestrator = _watch_orchestrator(
+        AsyncMock(), metadata_repo, chunk_repository=chunk_repository
+    )
+
+    await orchestrator.mark_file_deleted("gone.txt")
+
+    assert [path.name for path in chunk_repository.discarded] == ["gone.txt"]
+
+
+@pytest.mark.asyncio
+async def test_mark_file_deleted_survives_a_cache_discard_failure() -> None:
+    """A stale baseline failing to drop must not lose the tombstone."""
+    metadata_repo = AsyncMock()
+    metadata_repo.get_file_metadata.return_value = None
+
+    class ExplodingChunkRepository(FakeChunkRepository):
+        def discard(self, source_path: Path) -> None:
+            raise OSError("disk gone")
+
+    orchestrator = _watch_orchestrator(
+        AsyncMock(),
+        metadata_repo,
+        chunk_repository=ExplodingChunkRepository(),
+        delete_propagator=None,
+    )
+
+    await orchestrator.mark_file_deleted("gone.txt")
+
+    saved = metadata_repo.save_file_metadata.await_args.args[0]
+    assert saved.is_deleted is True
+
+
+@pytest.mark.asyncio
+async def test_mark_file_deleted_propagates_to_online_peers() -> None:
+    """Every online peer hears about the deletion through the propagator."""
+    metadata_repo = AsyncMock()
+    metadata_repo.get_file_metadata.return_value = None
+    peers = [_peer("dev-a"), _peer("dev-b")]
+    propagator = AsyncMock()
+    propagator.propagate.return_value = 2
+    orchestrator = _watch_orchestrator(
+        AsyncMock(),
+        metadata_repo,
+        online_peers=peers,
+        delete_propagator=propagator,
+    )
+
+    await orchestrator.mark_file_deleted("gone.txt")
+
+    propagator.propagate.assert_awaited_once_with(
+        "gone.txt", VersionVector({"watch-device": 1}), peers
+    )
+
+
+@pytest.mark.asyncio
+async def test_mark_file_deleted_without_propagator_stays_local() -> None:
+    """No propagator wired: the pre-ADR-0028 behavior, tombstone only."""
+    metadata_repo = AsyncMock()
+    metadata_repo.get_file_metadata.return_value = None
+    discovery_use_case = AsyncMock()
+    orchestrator = SyncOrchestrator(
+        metadata_repo=metadata_repo,
+        discovery_use_case=discovery_use_case,
+        conflict_use_case=AsyncMock(),
+        sync_root=Path("/sync"),
+        chunking_strategy=_chunking_strategy,
+        chunk_size=4 * 1024 * 1024,
+        device_id="watch-device",
+    )
+
+    await orchestrator.mark_file_deleted("gone.txt")
+
+    discovery_use_case.list_online_peers.assert_not_awaited()
+    saved = metadata_repo.save_file_metadata.await_args.args[0]
+    assert saved.is_deleted is True
+
+
+@pytest.mark.asyncio
+async def test_handle_peer_discovered_propagates_tombstones_to_a_new_peer() -> None:
+    """A peer that comes online after a deletion learns about it (ADR-0028)."""
+    metadata_repo = AsyncMock()
+    metadata_repo.list_all_files.return_value = [
+        FileMetadata("gone.txt", VersionVector({"dev-1": 4}), datetime.now(UTC), is_deleted=True),
+        FileMetadata("live.txt", VersionVector({"dev-1": 1}), datetime.now(UTC)),
+    ]
+    sync_file_use_case = AsyncMock()
+    sync_file_use_case.sync.return_value = SyncFileResult(transferred_count=0)
+    propagator = AsyncMock()
+    orchestrator = _orchestrator_with_auto_push(
+        sync_file_use_case, metadata_repo, delete_propagator=propagator
+    )
+
+    await orchestrator.start()
+    await orchestrator.handle_peer_discovered(_peer())
+
+    propagator.propagate.assert_awaited_once()
+    notify_args = propagator.propagate.await_args.args
+    assert notify_args[0] == "gone.txt"
+    assert notify_args[1] == VersionVector({"dev-1": 4})
+    assert [peer.identity.device_id for peer in notify_args[2]] == ["dev-1"]
+    sync_file_use_case.sync.assert_awaited_once()  # only live.txt
+    await orchestrator.stop()
+
+
+@pytest.mark.asyncio
+async def test_handle_peer_discovered_survives_a_tombstone_propagation_failure() -> None:
+    """A tombstone notification failing must not stop the content pushes."""
+    metadata_repo = AsyncMock()
+    metadata_repo.list_all_files.return_value = [
+        FileMetadata("gone.txt", VersionVector({"dev-1": 4}), datetime.now(UTC), is_deleted=True),
+        FileMetadata("live.txt", VersionVector({"dev-1": 1}), datetime.now(UTC)),
+    ]
+    sync_file_use_case = AsyncMock()
+    sync_file_use_case.sync.return_value = SyncFileResult(transferred_count=1)
+    propagator = AsyncMock()
+    propagator.propagate.side_effect = OSError("peer unreachable")
+    orchestrator = _orchestrator_with_auto_push(
+        sync_file_use_case, metadata_repo, delete_propagator=propagator
+    )
+
+    await orchestrator.start()
+    await orchestrator.handle_peer_discovered(_peer())
+
+    sync_file_use_case.sync.assert_awaited_once()  # live.txt still pushed
+    assert orchestrator.stats.errors_encountered == 1
+    await orchestrator.stop()

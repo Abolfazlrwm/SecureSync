@@ -37,6 +37,7 @@ from securesync.domain.chunking import ChunkRepository
 from securesync.domain.conflict import VersionVector
 from securesync.domain.crypto import AeadCipher
 from securesync.domain.manifest_exchange import (
+    DeleteAcknowledgement,
     ManifestExchangeTransport,
     ManifestWithVersion,
 )
@@ -73,6 +74,23 @@ class _MetadataLookup(Protocol):
         ...
 
 
+class _DeleteHandler(Protocol):
+    """Applies a peer's delete notification to the local device (ADR-0028).
+
+    Structural (a :class:`~typing.Protocol`), so the application-layer
+    `RemoteDeleteApplier` satisfies it without this infrastructure
+    module importing the application layer. The whole deletion policy
+    lives behind this callable; the transport's job is only to
+    authenticate (via the session-bound frame), path-check, and relay.
+    """
+
+    async def __call__(
+        self, relative_path: str, tombstone_vector: VersionVector
+    ) -> tuple[bool, str]:
+        """Apply or refuse the deletion; return (applied, reason token)."""
+        ...
+
+
 class TcpManifestExchangeTransport(ManifestExchangeTransport):
     """Serves local chunk manifests to peers, and requests theirs, over real TCP."""
 
@@ -86,6 +104,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         chunk_repository: ChunkRepository,
         sync_root: Path,
         metadata_lookup: _MetadataLookup | None = None,
+        delete_handler: _DeleteHandler | None = None,
     ) -> None:
         """Initialize the transport.
 
@@ -116,6 +135,11 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                 setups, tests) the version is reported as ``None``
                 and the caller falls back to content-hash-only
                 direction decisions.
+            delete_handler: Optional callable applying a peer's delete
+                notification (ADR-0028). When ``None``, inbound delete
+                notifications are answered with ``"no_delete_handler"``
+                and never touch the filesystem — the pre-propagation
+                behavior for peers that can't apply deletes.
         """
         self._own_device_id = own_device_id
         self._listen_host = listen_host
@@ -126,6 +150,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         self._chunk_repository = chunk_repository
         self._sync_root = sync_root
         self._metadata_lookup = metadata_lookup
+        self._delete_handler = delete_handler
         self._active_connections = 0
         self._server: asyncio.Server | None = None
 
@@ -237,6 +262,61 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         for chunk_payload in response_packet.payload["chunks"]:
             yield self._chunk_from_payload(chunk_payload)
 
+    async def notify_delete(
+        self, peer: Peer, relative_path: str, tombstone_vector: VersionVector
+    ) -> DeleteAcknowledgement:
+        """Notify `peer` that `relative_path` was deleted here (ADR-0028).
+
+        Args:
+            peer: The peer to notify.
+            relative_path: The deleted file, as a path relative to each
+                side's own sync root.
+            tombstone_vector: This device's tombstone version vector for
+                the file — the receiver compares it against its own
+                lineage before applying anything.
+
+        Returns:
+            The peer's :class:`DeleteAcknowledgement`. A peer that
+            cannot apply deletions (no handler configured) answers
+            ``deleted=False`` with reason ``"no_delete_handler"``.
+
+        Raises:
+            NoSessionError: If the peer has no confirmed session.
+            OSError: If `peer` can't be reached.
+            ProtocolError: If the peer's answer is malformed.
+        """
+        session = self._sessions.get_send_session(peer.device_id)
+        if session is None:
+            raise NoSessionError(
+                f"no confirmed session for {peer.device_id!r} — a handshake must complete first"
+            )
+        payload = {
+            "relative_path": relative_path,
+            "version": {"counters": dict(tombstone_vector.counters)},
+        }
+        frame = self._channel.seal(session, PacketType.FILE_DELETE, payload)
+
+        reader, writer = await asyncio.open_connection(
+            peer.address.ip_address, session.manifest_port
+        )
+        try:
+            await self._write_message(writer, {"envelope": frame})
+            response = await self._read_message(reader)
+        finally:
+            writer.close()
+            with contextlib.suppress(ConnectionError):
+                await writer.wait_closed()
+
+        response_packet, _ = self._channel.open(response["envelope"])
+        if response_packet.header.packet_type is not PacketType.FILE_DELETE:
+            raise ProtocolError(
+                f"expected FILE_DELETE acknowledgement, got {response_packet.header.packet_type}"
+            )
+        return DeleteAcknowledgement(
+            deleted=bool(response_packet.payload["deleted"]),
+            reason=str(response_packet.payload["reason"]),
+        )
+
     async def _handle_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -258,6 +338,9 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             if request_packet.header.packet_type == PacketType.CHUNK_REQUEST:
                 response_payload = self._build_chunk_response(request_packet.payload)
                 response_type = PacketType.CHUNK_DATA
+            elif request_packet.header.packet_type == PacketType.FILE_DELETE:
+                response_payload = await self._build_delete_response(request_packet.payload)
+                response_type = PacketType.FILE_DELETE
             else:
                 response_payload = await self._build_manifest_response(request_packet.payload)
                 response_type = PacketType.FILE_MANIFEST
@@ -297,6 +380,27 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             # yet, though in practice both are written together.
             "version": {"counters": version.counters} if version is not None else None,
         }
+
+    async def _build_delete_response(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        """Path-check a peer's delete notification and delegate to the handler (ADR-0028).
+
+        The path is resolved through the same guard the manifest and
+        chunk requests use — an unsafe path is refused before the
+        handler ever sees it. With no handler configured, the
+        notification is answered but never applied.
+        """
+        relative_path = request_payload["relative_path"]
+        if self._delete_handler is None:
+            return {"deleted": False, "reason": "no_delete_handler"}
+        try:
+            self._safe_resolve(relative_path)
+        except UnsafePathError:
+            return {"deleted": False, "reason": "unsafe_path"}
+        version_payload = request_payload.get("version") or {}
+        counters = version_payload.get("counters") or {}
+        tombstone_vector = VersionVector({str(k): int(v) for k, v in counters.items()})
+        deleted, reason = await self._delete_handler(relative_path, tombstone_vector)
+        return {"deleted": bool(deleted), "reason": str(reason)}
 
     async def _resolve_version(self, relative_path: str) -> VersionVector | None:
         """Look up the local VersionVector for `relative_path`.

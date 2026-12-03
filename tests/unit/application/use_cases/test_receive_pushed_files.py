@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import time
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 from securesync.application.use_cases.receive_pushed_files import (
@@ -21,6 +22,8 @@ from securesync.application.use_cases.receive_pushed_files import (
     _PendingFile,
 )
 from securesync.domain.chunk import Chunk, ChunkAlgorithm, ChunkHash, ChunkMetadata
+from securesync.domain.conflict import VersionVector
+from securesync.domain.metadata import FileMetadata
 from securesync.domain.transfer import IncomingPush
 from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
 from securesync.infrastructure.chunking.sha256_hash_provider import SHA256HashProvider
@@ -61,8 +64,19 @@ def _chunk(data: bytes, *, index: int = 0, offset: int = 0) -> Chunk:
     )
 
 
-def _push(relative_path: str, chunk: Chunk, *, total_chunks: int) -> IncomingPush:
-    return IncomingPush(relative_path=relative_path, total_chunks=total_chunks, chunk=chunk)
+def _push(
+    relative_path: str,
+    chunk: Chunk,
+    *,
+    total_chunks: int,
+    version_vector: VersionVector | None = None,
+) -> IncomingPush:
+    return IncomingPush(
+        relative_path=relative_path,
+        total_chunks=total_chunks,
+        chunk=chunk,
+        version_vector=version_vector,
+    )
 
 
 def _receiver(
@@ -250,3 +264,98 @@ class TestCleanup:
 
         assert not (sync_root / "second.bin").exists()
         assert metadata.saved == []
+
+
+class TestTombstoneGuard:
+    """A push must not resurrect a file this device has tombstoned (ADR-0028)."""
+
+    async def _receiver_with_tombstone(
+        self,
+        sync_root: Path,
+        transport: FakeTransferTransport,
+        tombstone: VersionVector,
+    ) -> tuple[ReceivePushedFilesUseCase, FakeMetadataRepository]:
+        metadata = FakeMetadataRepository()
+        await metadata.save_file_metadata(
+            FileMetadata(
+                file_path="gone.txt",
+                version_vector=tombstone,
+                last_modified=datetime.now(UTC),
+                is_deleted=True,
+            )
+        )
+        use_case = ReceivePushedFilesUseCase(
+            transport=transport,
+            sync_root=sync_root,
+            file_reconstructor=LocalFileReconstructor(),
+            metadata_repo=metadata,
+            own_device_id=_DEVICE_ID,
+            hasher=SHA256HashProvider(),
+        )
+        return use_case, metadata
+
+    async def test_stale_push_for_a_tombstoned_file_is_refused(self, tmp_path: Path) -> None:
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        transport = FakeTransferTransport()
+        transport.pushes.append(
+            _push(
+                "gone.txt",
+                _chunk(b"stale content"),
+                total_chunks=1,
+                version_vector=VersionVector({"sender": 1}),
+            )
+        )
+        # This device tombstoned the file at {receiver: 2} — strictly
+        # newer than what the sender is pushing.
+        use_case, metadata = await self._receiver_with_tombstone(
+            sync_root, transport, VersionVector({"receiver": 2})
+        )
+
+        await use_case.run_forever()
+
+        assert not (sync_root / "gone.txt").exists()
+        assert _partials(sync_root) == []
+        saved = metadata.saved[0]
+        assert saved.is_deleted is True, "the tombstone must survive the refused push"
+
+    async def test_push_without_a_version_never_beats_a_tombstone(self, tmp_path: Path) -> None:
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        transport = FakeTransferTransport()
+        transport.pushes.append(
+            _push("gone.txt", _chunk(b"legacy sender"), total_chunks=1, version_vector=None)
+        )
+        use_case, metadata = await self._receiver_with_tombstone(
+            sync_root, transport, VersionVector({"receiver": 1})
+        )
+
+        await use_case.run_forever()
+
+        assert not (sync_root / "gone.txt").exists()
+
+    async def test_content_causally_after_the_delete_clears_the_tombstone(
+        self, tmp_path: Path
+    ) -> None:
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        transport = FakeTransferTransport()
+        # The sender's edit {sender: 2} strictly dominates the delete
+        # {sender: 1}: work done after the deletion was known.
+        transport.pushes.append(
+            _push(
+                "gone.txt",
+                _chunk(b"recreated after the delete"),
+                total_chunks=1,
+                version_vector=VersionVector({"sender": 2}),
+            )
+        )
+        use_case, metadata = await self._receiver_with_tombstone(
+            sync_root, transport, VersionVector({"sender": 1})
+        )
+
+        await use_case.run_forever()
+
+        assert (sync_root / "gone.txt").read_bytes() == b"recreated after the delete"
+        saved = metadata.saved[-1]
+        assert saved.is_deleted is False, "the tombstone is overridden by newer content"

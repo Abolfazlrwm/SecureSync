@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from securesync.application.observers.auto_sync_observer import AutoSyncFileObserver
+from securesync.application.received_file_registry import RecentlyReceivedFiles
 from securesync.domain.events import FileSystemEvent, FileSystemEventType
 
 
@@ -109,6 +110,28 @@ async def test_deleted_file_becomes_a_tombstone_not_a_sync(tmp_path: Path) -> No
     await observer.on_file_event(_event(FileSystemEventType.DELETED, tmp_path / "gone.txt"))
 
     assert trigger.deleted == ["gone.txt"]
+    assert trigger.synced == []
+
+
+@pytest.mark.asyncio
+async def test_delete_echo_from_applying_a_peers_delete_is_suppressed(tmp_path: Path) -> None:
+    """Removing a file because a *peer* said so must not re-propagate (ADR-0028).
+
+    The remote-delete applier records the path in ``received_files``
+    before it unlinks, so the DELETED event the watcher fires lands in
+    the suppression window and never reaches ``mark_file_deleted`` —
+    otherwise this device would bump its own counter over the
+    acknowledged tombstone and broadcast the deletion back to its
+    author.
+    """
+    trigger = FakeSyncTrigger()
+    registry = RecentlyReceivedFiles()
+    registry.record("gone.txt")
+    observer = AutoSyncFileObserver(trigger, tmp_path, received_files=registry)
+
+    await observer.on_file_event(_event(FileSystemEventType.DELETED, tmp_path / "gone.txt"))
+
+    assert trigger.deleted == []
     assert trigger.synced == []
 
 

@@ -61,6 +61,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `storage.tombstone_reconcile_interval_s: 0`) restores the 1.8
   behaviour of keeping every tombstone forever. The metadata store
   gains one additive `tombstone_acks` table on next connect.
+- Bandwidth limiting (ADR-0031): `network.bandwidth_limit_mib_s` caps
+  chunk transfers with a token bucket — one bucket per direction at
+  the configured rate (MiB/s), wired as a decorator on the transfer
+  port, so pushes and pulls are paced while the TCP adapter stays
+  byte-plumbing. Tokens accrue up to a burst of two chunk sizes, so
+  idle time between files is banked rather than wasted, and a send
+  that outruns the bucket waits only its deficit at the refill rate.
+  Unsolicited pushes a peer sends are paced by that peer's own
+  limiter; sleeping on the receiving side would only buffer delay.
+  The default of 0 constructs no limiter at all — the hot path is
+  byte-for-byte the unthrottled one.
 
 ### Fixed
 

@@ -32,6 +32,12 @@ class NetworkConfig:
     # constraint (fast LAN, slow CPU) or when frame lengths must not correlate
     # with content compressibility; see docs/security.md for that tradeoff.
     compression_enabled: bool = True
+    # Bandwidth limit (ADR-0031): steady-state cap on chunk transfers, in
+    # MiB per second, applied per direction (upload and download each get
+    # a bucket of this rate; unsolicited pushes a peer sends are paced by
+    # the sender's own limiter). 0 — the default — disables limiting and
+    # wires the transport unwrapped: sync as fast as the wire allows.
+    bandwidth_limit_mib_s: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

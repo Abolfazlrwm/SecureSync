@@ -71,6 +71,9 @@ flowchart LR
   and structured files travel with far fewer bytes, incompressible data
   costs nothing, decompression is bomb-guarded, and older peers keep the
   exact legacy wire format
+- Optional bandwidth limiting (`network.bandwidth_limit_mib_s`): a
+  token-bucket cap per direction, so a sync can share a VPN or metered
+  link with everything else on it
 - Peer discovery over mDNS
 - A binary wire protocol (32-byte header, MessagePack payload) over
   asyncio TCP, encrypted with AES-256-GCM or ChaCha20-Poly1305
@@ -90,7 +93,7 @@ flowchart LR
   step on the receiving side
 - A `securesync` CLI (init / config / peers / sync / pull / daemon / trust)
   and YAML configuration with graceful shutdown
-- 858 tests at 95% line coverage, property-based tests for the decoders
+- 874 tests at 95% line coverage, property-based tests for the decoders
   and the chunk engine, and a security suite covering path traversal,
   replay, and handshake impersonation
 

@@ -33,6 +33,7 @@ from securesync.application.use_cases.transfer_chunks import (
 from securesync.domain.chunk import ChunkCollection
 from securesync.domain.conflict import VersionVector
 from securesync.domain.sync_direction import SyncDirectionResolver
+from securesync.domain.transfer import TransferTransport
 from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
 from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
 from securesync.infrastructure.chunking.sha256_hash_provider import SHA256HashProvider
@@ -59,6 +60,9 @@ from securesync.infrastructure.networking.in_memory_conflict_repository import (
 )
 from securesync.infrastructure.networking.in_memory_peer_repository import InMemoryPeerRepository
 from securesync.infrastructure.networking.mdns_discovery import MdnsDiscoveryService
+from securesync.infrastructure.networking.rate_limited_transport import (
+    RateLimitedTransferTransport,
+)
 from securesync.infrastructure.networking.session_store import PeerSession, SessionStore
 from securesync.infrastructure.networking.tcp_manifest_exchange import (
     TcpManifestExchangeTransport,
@@ -68,6 +72,7 @@ from securesync.infrastructure.networking.x25519_handshake import HandshakeServe
 from securesync.infrastructure.networking.x25519_session_coordinator import (
     X25519SessionCoordinator,
 )
+from securesync.shared.rate_limit import TokenBucketRateLimiter
 
 logger = structlog.get_logger()
 
@@ -195,11 +200,36 @@ async def bootstrap(
 
     session_coordinator = X25519SessionCoordinator(handshake, sessions)
     cipher = AesGcmCipher()
-    transport = TcpTransferTransport(
+    tcp_transport = TcpTransferTransport(
         device_id, _LISTEN_HOST, config.network.transfer_port, cipher, sessions
     )
-    await transport.start()
-    stop_stack.append(transport.stop)
+    await tcp_transport.start()
+
+    # ADR-0031: a configured bandwidth limit wraps the started TCP
+    # transport at the port seam — pushes and pulls are paced, the TCP
+    # adapter stays byte-plumbing. `bandwidth_limit_mib_s: 0` (the
+    # default) skips the wrapper entirely, so the hot path is untouched
+    # unless the user asked to be throttled.
+    transport: TransferTransport = tcp_transport
+    if config.network.bandwidth_limit_mib_s > 0:
+        rate = config.network.bandwidth_limit_mib_s * 1024 * 1024
+        # The burst is two chunk sizes, so a send after an idle period
+        # never waits for tokens it has already banked.
+        burst = 2 * config.storage.chunk_size
+        transport = RateLimitedTransferTransport(
+            tcp_transport,
+            TokenBucketRateLimiter(rate, burst),
+            TokenBucketRateLimiter(rate, burst),
+        )
+        logger.info(
+            "bandwidth_limit_enabled",
+            mib_per_second=config.network.bandwidth_limit_mib_s,
+            burst_bytes=burst,
+        )
+    # The wrapper's stop delegates to the inner transport, so the TCP
+    # transport's own stop is the one entry the shutdown stack needs.
+    stop_stack.append(tcp_transport.stop)
+
     download_use_case = DownloadChunksUseCase(transport)
     upload_use_case = UploadChunksUseCase(transport)
 

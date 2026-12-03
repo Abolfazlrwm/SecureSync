@@ -95,3 +95,25 @@ def test_tombstone_reconciliation_can_be_configured_and_disabled(tmp_path) -> No
 
     assert config.storage.tombstone_reconcile_interval_s == 0
     assert config.storage.tombstone_retention_days == 0
+
+
+def test_bandwidth_limit_defaults_to_unlimited(tmp_path) -> None:
+    """ADR-0031 ships off: no limiter exists on the hot path unless asked."""
+    config_file = tmp_path / "default.yaml"
+    with open(config_file, "w") as f:
+        f.write("")
+
+    config = YamlConfigLoader.load(str(config_file))
+
+    assert config.network.bandwidth_limit_mib_s == 0.0
+
+
+def test_bandwidth_limit_round_trips_from_yaml(tmp_path) -> None:
+    config_data = {"network": {"bandwidth_limit_mib_s": 2.5}}
+    config_file = tmp_path / "limited.yaml"
+    with open(config_file, "w") as f:
+        yaml.dump(config_data, f)
+
+    config = YamlConfigLoader.load(str(config_file))
+
+    assert config.network.bandwidth_limit_mib_s == 2.5

@@ -8,7 +8,7 @@ the chunks that changed are sent, not the whole file. The
 [demo page](demo.md) shows a full two-device run before you install
 anything.
 
-It is a beta. The core works and is tested hard: 858 tests, 95% line
+It is a beta. The core works and is tested hard: 874 tests, 95% line
 coverage, and end-to-end tests that sync real files between two
 processes over real sockets — one driving the daemon's watcher, one
 driving peer discovery — on every push. That said, it is built for

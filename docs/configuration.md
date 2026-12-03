@@ -76,6 +76,13 @@ network:
   # when frame lengths must not correlate with content compressibility,
   # see docs/security.md).
   compression_enabled: true
+  # Bandwidth limit (ADR-0031): steady-state cap on chunk transfers, in
+  # MiB per second (1024² bytes), applied to each direction
+  # independently — a value of 2 means 2 MiB/s of upload AND 2 MiB/s of
+  # download. Pushes and pulls are paced; unsolicited pushes a peer
+  # sends are paced by that peer's own limiter. Default 0: no limiter
+  # is built at all, and the daemon syncs as fast as the wire allows.
+  bandwidth_limit_mib_s: 0.0
 
 # "DEBUG", "INFO", "WARNING", "ERROR"
 log_level: "INFO"

@@ -15,6 +15,12 @@
   protocol's existing message ceiling. Text-like chunks travel with
   83–99% fewer bytes; the numbers and the CPU cost are measured in
   `benchmarks/bench_compression.py`, not asserted.
+- **Bandwidth limiting** (ADR-0031) - an optional token-bucket cap on
+  chunk transfers (`network.bandwidth_limit_mib_s`), one bucket per
+  direction, wired as a decorator on the transfer port so pushes and
+  pulls are paced and the TCP adapter stays byte-plumbing. Idled
+  capacity is banked, not wasted; 0 (the default) leaves the hot path
+  untouched.
 - **Delta sync** - content-hash comparison of a file's current chunks
   against the recorded baseline, so only changed chunks are transferred.
 - **Peer discovery** - mDNS via zeroconf, with online/offline tracking.
@@ -61,13 +67,12 @@
   peer discovery, one by the filesystem watcher — the latter now also
   proves a deletion propagating to the peer), plus property-based
   tests for the decoders and chunking, and security tests for path
-  traversal, replay, and handshake impersonation. 858 tests, 95%
+  traversal, replay, and handshake impersonation. 874 tests, 95%
   coverage.
 
 ## Next up
 
 - Resumable transfers for large files and flaky links.
-- Bandwidth/rate limiting.
 - Per-peer and per-file statistics in the CLI dashboard.
 
 ## Out of scope for now

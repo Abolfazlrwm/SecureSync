@@ -35,6 +35,7 @@ gets a new ADR that says so and links back, rather than editing history).
 | [0028](0028-delete-propagation.md) | Delete Propagation — the Receiver Decides | Accepted |
 | [0029](0029-compression-before-encryption.md) | Compression Before Encryption, Negotiated on the Manifest Exchange | Accepted |
 | [0030](0030-tombstone-reconciliation.md) | Tombstone Reconciliation — Pruning What Every Holder Acknowledged | Accepted |
+| [0031](0031-bandwidth-limiting-at-the-transfer-seam.md) | Bandwidth Limiting at the Transfer Seam | Accepted |
 
 ## Template for new ADRs
 

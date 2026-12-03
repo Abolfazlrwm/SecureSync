@@ -10,6 +10,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Explicit for defense in depth: the repository default is already
+# "read", but pinning it here keeps CI least-privilege even if someone
+# later loosens the org or repo default.
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: Lint (ruff)

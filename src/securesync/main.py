@@ -25,6 +25,7 @@ from securesync.application.use_cases.discover_peers import DiscoverPeersUseCase
 from securesync.application.use_cases.monitor_directories import MonitorDirectoriesUseCase
 from securesync.application.use_cases.receive_pushed_files import ReceivePushedFilesUseCase
 from securesync.application.use_cases.sync_file import SyncFileUseCase
+from securesync.application.use_cases.tombstone_reconciliation import ReconcileTombstonesUseCase
 from securesync.application.use_cases.transfer_chunks import (
     DownloadChunksUseCase,
     UploadChunksUseCase,
@@ -46,7 +47,10 @@ from securesync.infrastructure.crypto.pyca_crypto import (
     PycaKeyExchangeProvider,
 )
 from securesync.infrastructure.filesystem.watchdog_watcher import WatchdogFileWatcher
-from securesync.infrastructure.metadata.sqlite_metadata_repository import SqliteMetadataRepository
+from securesync.infrastructure.metadata.sqlite_metadata_repository import (
+    SqliteMetadataRepository,
+    SqliteTombstoneAckRepository,
+)
 from securesync.infrastructure.networking.file_trusted_peer_repository import (
     FileTrustedPeerRepository,
 )
@@ -141,6 +145,13 @@ async def bootstrap(
     metadata_repo = SqliteMetadataRepository(config.storage.database_path)
     await metadata_repo.connect()
     stop_stack.append(metadata_repo.close)
+
+    # ADR-0030: the per-peer "holds no copy" acknowledgements that the
+    # tombstone reconciliation pass consumes. Same database file as the
+    # metadata store — the two answer one question together.
+    tombstone_acks = SqliteTombstoneAckRepository(config.storage.database_path)
+    await tombstone_acks.connect()
+    stop_stack.append(tombstone_acks.close)
     # One-off resolve() during startup bootstrap, not a hot loop — the
     # anyio/trio Path this rule wants isn't worth a new dependency here.
     storage_dir = Path(config.storage.database_path).resolve().parent  # noqa: ASYNC240
@@ -249,6 +260,7 @@ async def bootstrap(
         Path(config.storage.sync_directory),
         device_id,
         received_files=recently_received,
+        ack_store=tombstone_acks,
     )
     manifest_exchange = TcpManifestExchangeTransport(
         device_id,
@@ -308,8 +320,31 @@ async def bootstrap(
         discovery_enabled=config.network.discovery_enabled,
         device_id=device_id,
         chunk_repository=chunk_repository,
-        delete_propagator=PropagateDeletionUseCase(manifest_exchange, device_id),
+        delete_propagator=PropagateDeletionUseCase(manifest_exchange, device_id, tombstone_acks),
+        tombstone_acks=tombstone_acks,
     )
+
+    # ADR-0030: periodically prune tombstones every peer (and this
+    # device) has acknowledged, once the youngest acknowledgement is
+    # older than the retention window. The cancellation in the finally
+    # below is the stop signal, like every background loop here.
+    tombstone_task: asyncio.Task[None] | None = None
+    if config.storage.tombstone_reconcile_interval_s > 0:
+        tombstone_reconciler = ReconcileTombstonesUseCase(
+            metadata_repo,
+            peer_repository,
+            tombstone_acks,
+            device_id,
+            retention_days=config.storage.tombstone_retention_days,
+        )
+        tombstone_task = asyncio.create_task(
+            tombstone_reconciler.run_forever(config.storage.tombstone_reconcile_interval_s)
+        )
+    else:
+        logger.info(
+            "tombstone_reconciliation_disabled",
+            note="tombstones are kept forever (1.8 behaviour)",
+        )
 
     # 3b. Watch the sync directory: a created or modified file is synced
     # to every online peer the moment it settles (ADR-0006 finally meets
@@ -372,7 +407,7 @@ async def bootstrap(
         for stop in reversed(stop_stack):
             with contextlib.suppress(Exception):
                 await stop()
-        for task in (drain_task, receive_pushes_task):
+        for task in (drain_task, receive_pushes_task, tombstone_task):
             if task is not None:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

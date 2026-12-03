@@ -113,5 +113,6 @@ nav:
       - adr/0027-handshake-transcript-binding-gap.md
       - adr/0028-delete-propagation.md
       - adr/0029-compression-before-encryption.md
+      - adr/0030-tombstone-reconciliation.md
 
 strict: true

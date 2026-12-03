@@ -81,12 +81,16 @@ flowchart LR
 - Deletion propagation: a file deleted on one device is removed from
   every online peer, and from peers that come online later; an edit
   newer than the delete always wins
+- Tombstone reconciliation: a deletion's metadata is pruned once every
+  holder has acknowledged it and the deletion has aged past the
+  retention window (30 days by default, configurable or disableable),
+  so the store tracks recently deleted paths, not all of them
 - SQLite for metadata: files, chunks, version history
 - A push receiver that reconstructs incoming files without any manual
   step on the receiving side
 - A `securesync` CLI (init / config / peers / sync / pull / daemon / trust)
   and YAML configuration with graceful shutdown
-- 828 tests at 95% line coverage, property-based tests for the decoders
+- 858 tests at 95% line coverage, property-based tests for the decoders
   and the chunk engine, and a security suite covering path traversal,
   replay, and handshake impersonation
 

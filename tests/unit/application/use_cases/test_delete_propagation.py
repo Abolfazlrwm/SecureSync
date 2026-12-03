@@ -43,6 +43,7 @@ from tests.doubles import (
     FakeChunkRepository,
     FakeManifestExchangeTransport,
     FakeMetadataRepository,
+    FakeTombstoneAckRepository,
 )
 
 
@@ -313,3 +314,160 @@ def test_policy_table(
     local_newer = tombstone_vector <= local_vector and local_vector != tombstone_vector
     applied = not (concurrent or local_newer)
     assert applied is expected
+
+
+# --------------------------------------------------------------------------
+# Tombstone acknowledgement recording (ADR-0030)
+# --------------------------------------------------------------------------
+
+
+async def test_propagate_records_acks_for_peers_that_applied() -> None:
+    exchange = FakeManifestExchangeTransport()
+    acks = FakeTombstoneAckRepository()
+    use_case = PropagateDeletionUseCase(exchange, device_id="device-a", ack_store=acks)
+
+    await use_case.propagate("gone.txt", VersionVector({"device-a": 1}), [_peer("device-b")])
+
+    assert acks.recorded == [("gone.txt", "device-b", "applied")]
+    stored = await acks.acks_for_path("gone.txt")
+    assert set(stored) == {"device-b"}
+
+
+async def test_propagate_records_an_already_deleted_answer_too() -> None:
+    """``already_deleted`` proves the peer holds no copy — it counts."""
+    exchange = FakeManifestExchangeTransport()
+    exchange.delete_acks["device-b"] = (True, ALREADY_DELETED)
+    acks = FakeTombstoneAckRepository()
+    use_case = PropagateDeletionUseCase(exchange, device_id="device-a", ack_store=acks)
+
+    await use_case.propagate("gone.txt", VersionVector({"device-a": 1}), [_peer("device-b")])
+
+    assert acks.recorded == [("gone.txt", "device-b", ALREADY_DELETED)]
+
+
+async def test_propagate_records_nothing_for_a_refusing_peer() -> None:
+    """A peer that kept its copy must never count as 'holds no copy'."""
+    exchange = FakeManifestExchangeTransport()
+    exchange.delete_acks["device-b"] = (False, LOCAL_NEWER)
+    acks = FakeTombstoneAckRepository()
+    use_case = PropagateDeletionUseCase(exchange, device_id="device-a", ack_store=acks)
+
+    await use_case.propagate("gone.txt", VersionVector({"device-a": 1}), [_peer("device-b")])
+
+    assert acks.recorded == []
+    assert await acks.acks_for_path("gone.txt") == {}
+
+
+async def test_propagate_records_nothing_for_an_unreachable_peer() -> None:
+    exchange = FakeManifestExchangeTransport()
+    exchange.notify_delete = _raise_for("device-b", exchange.notify_delete)  # type: ignore[assignment]
+    acks = FakeTombstoneAckRepository()
+    use_case = PropagateDeletionUseCase(exchange, device_id="device-a", ack_store=acks)
+
+    await use_case.propagate("gone.txt", VersionVector({"device-a": 1}), [_peer("device-b")])
+
+    assert acks.recorded == []
+
+
+async def test_propagate_without_an_ack_store_still_propagates() -> None:
+    """``None`` keeps the minimal 1.8 wiring: logging only, no bookkeeping."""
+    exchange = FakeManifestExchangeTransport()
+    use_case = PropagateDeletionUseCase(exchange, device_id="device-a")
+
+    applied = await use_case.propagate(
+        "gone.txt", VersionVector({"device-a": 1}), [_peer("device-b")]
+    )
+
+    assert applied == 1
+    assert exchange.delete_calls == [("device-b", "gone.txt", VersionVector({"device-a": 1}))]
+
+
+async def test_applier_records_a_self_ack_when_it_applies(tmp_path: Path) -> None:
+    sync = tmp_path / "sync"
+    sync.mkdir()
+    (sync / "gone.txt").write_bytes(b"old content")
+    metadata_repo = FakeMetadataRepository()
+    await metadata_repo.save_file_metadata(
+        _content_metadata("gone.txt", VersionVector({"device-a": 2}))
+    )
+    acks = FakeTombstoneAckRepository()
+    applier = RemoteDeleteApplier(
+        metadata_repo,
+        FakeChunkRepository(),
+        sync,
+        device_id="device-b",
+        ack_store=acks,
+    )
+
+    deleted, reason = await applier.handle_delete("gone.txt", VersionVector({"device-a": 3}))
+
+    assert (deleted, reason) == (True, APPLIED)
+    assert acks.recorded == [("gone.txt", "device-b", APPLIED)]
+
+
+async def test_applier_records_a_self_ack_when_already_deleted(tmp_path: Path) -> None:
+    """An idempotent re-acknowledgement still proves this device holds no copy."""
+    sync = tmp_path / "sync"
+    sync.mkdir()
+    metadata_repo = FakeMetadataRepository()
+    await metadata_repo.save_file_metadata(
+        _tombstone_metadata("gone.txt", VersionVector({"device-a": 3}))
+    )
+    acks = FakeTombstoneAckRepository()
+    applier = RemoteDeleteApplier(
+        metadata_repo,
+        FakeChunkRepository(),
+        sync,
+        device_id="device-b",
+        ack_store=acks,
+    )
+
+    deleted, reason = await applier.handle_delete("gone.txt", VersionVector({"device-a": 3}))
+
+    assert (deleted, reason) == (True, ALREADY_DELETED)
+    assert acks.recorded == [("gone.txt", "device-b", ALREADY_DELETED)]
+
+
+async def test_applier_records_nothing_when_it_refuses(tmp_path: Path) -> None:
+    """A refused notification leaves this device holding content — no ack."""
+    metadata_repo = FakeMetadataRepository()
+    await metadata_repo.save_file_metadata(
+        _content_metadata("gone.txt", VersionVector({"device-b": 9}))
+    )
+    acks = FakeTombstoneAckRepository()
+    applier = RemoteDeleteApplier(
+        metadata_repo,
+        FakeChunkRepository(),
+        tmp_path / "sync",
+        device_id="device-b",
+        ack_store=acks,
+    )
+
+    deleted, reason = await applier.handle_delete("gone.txt", VersionVector({"device-a": 3}))
+
+    assert deleted is False
+    assert acks.recorded == []
+
+
+async def test_applier_without_a_device_id_records_no_self_ack(tmp_path: Path) -> None:
+    """No identity, no self-acknowledgement — there is nobody to credit."""
+    sync = tmp_path / "sync"
+    sync.mkdir()
+    (sync / "gone.txt").write_bytes(b"old content")
+    metadata_repo = FakeMetadataRepository()
+    await metadata_repo.save_file_metadata(
+        _content_metadata("gone.txt", VersionVector({"device-a": 2}))
+    )
+    acks = FakeTombstoneAckRepository()
+    applier = RemoteDeleteApplier(
+        metadata_repo,
+        FakeChunkRepository(),
+        sync,
+        device_id=None,
+        ack_store=acks,
+    )
+
+    deleted, _ = await applier.handle_delete("gone.txt", VersionVector({"device-a": 3}))
+
+    assert deleted is True
+    assert acks.recorded == []

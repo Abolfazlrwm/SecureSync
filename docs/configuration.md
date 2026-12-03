@@ -43,6 +43,19 @@ storage:
   # tombstones either way; deletions propagate to online peers and
   # to peers that come online later (ADR-0028).
   watch_enabled: true
+  # Tombstone reconciliation (ADR-0030): how often the daemon runs the
+  # pass that prunes tombstones every peer (and this device) has
+  # acknowledged, in seconds. Default 3600 (hourly). Set 0 to disable
+  # the periodic pass — tombstones are then kept forever, exactly like
+  # releases before 1.9.
+  tombstone_reconcile_interval_s: 3600
+  # Minimum age of the youngest acknowledgement before a
+  # fully-acknowledged tombstone may be pruned, in days. Default 30.
+  # This is the margin against a peer that has been offline since
+  # before the deletion rejoining with a stale copy and re-syncing it
+  # (the one correctness tradeoff of pruning at all — see ADR-0030).
+  # Set 0 to never prune, whatever the interval.
+  tombstone_retention_days: 30
 
 network:
   # Handshake server port: peers connect here to authenticate and

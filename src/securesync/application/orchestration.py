@@ -22,7 +22,7 @@ from securesync.application.use_cases.transfer_chunks import (
 from securesync.domain.chunking import ChunkingStrategy, ChunkRepository
 from securesync.domain.conflict import VersionVector
 from securesync.domain.handshake import SessionCoordinator
-from securesync.domain.metadata import FileMetadata, MetadataRepository
+from securesync.domain.metadata import FileMetadata, MetadataRepository, TombstoneAckRepository
 from securesync.domain.networking import Peer
 
 logger = structlog.get_logger()
@@ -99,6 +99,7 @@ class SyncOrchestrator:
         device_id: str | None = None,
         chunk_repository: ChunkRepository | None = None,
         delete_propagator: DeletePropagator | None = None,
+        tombstone_acks: TombstoneAckRepository | None = None,
     ) -> None:
         """Initialize the orchestrator.
 
@@ -160,6 +161,7 @@ class SyncOrchestrator:
         self._device_id = device_id
         self._chunk_repository = chunk_repository
         self._delete_propagator = delete_propagator
+        self._tombstone_acks = tombstone_acks
 
         self._state = SyncState.IDLE
         self._stats = SyncStats()
@@ -330,7 +332,10 @@ class SyncOrchestrator:
         1. The tombstone is written into the metadata store with the
            local counter bumped, which stops
            :meth:`_auto_push_known_files` from resurrecting the file
-           and gives the deletion a causal claim to send.
+           and gives the deletion a causal claim to send. This device's
+           own "holds no copy" acknowledgement is recorded alongside it
+           (ADR-0030), so the tombstone can eventually be pruned once
+           every peer has acknowledged too.
         2. The file's cached chunk manifest is discarded, so this
            device stops advertising content its own lineage says is
            gone — before the propagation step, so the window in which
@@ -361,6 +366,22 @@ class SyncOrchestrator:
             )
         )
         logger.info("file_marked_deleted", file_path=relative_path)
+
+        # ADR-0030: this device demonstrably holds no copy of the file
+        # (the user deleted it; the tombstone is recorded; the chunk
+        # baseline is dropped below). Record that, so the reconciliation
+        # pass can one day prune this tombstone once every peer has
+        # said the same. Bookkeeping, not correctness — never let it
+        # break the deletion itself.
+        if self._tombstone_acks is not None and self._device_id is not None:
+            try:
+                await self._tombstone_acks.record_ack(relative_path, self._device_id, "applied")
+            except Exception as e:  # noqa: BLE001 — bookkeeping must not break the deletion
+                logger.warning(
+                    "tombstone_self_ack_record_failed",
+                    relative_path=relative_path,
+                    error=str(e),
+                )
 
         if self._chunk_repository is not None and self._sync_root is not None:
             try:

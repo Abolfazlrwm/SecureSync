@@ -46,6 +46,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   one authenticated message (`FILE_DELETE`, 0x13) with an explicit
   acknowledgement; peers without a delete handler answer
   `no_delete_handler` and are skipped.
+- Tombstone reconciliation (ADR-0030): a periodic daemon pass prunes a
+  deleted file's tombstone once every holder has acknowledged holding
+  no copy — every peer this device knows about, plus the device itself,
+  each confirmed through ADR-0028's `applied`/`already_deleted`
+  acknowledgements (a peer that refused still holds content and blocks
+  pruning) — and the youngest acknowledgement is older than
+  `storage.tombstone_retention_days` (default 30). Acknowledgement
+  timestamps are first-write-wins, so a long-lived swarm
+  re-acknowledging a tombstone cannot push its prune date into the
+  future. The retention window is the documented margin against a
+  peer that has been offline since before the deletion rejoining with
+  a stale copy; `storage.tombstone_retention_days: 0` (or
+  `storage.tombstone_reconcile_interval_s: 0`) restores the 1.8
+  behaviour of keeping every tombstone forever. The metadata store
+  gains one additive `tombstone_acks` table on next connect.
 
 ### Fixed
 

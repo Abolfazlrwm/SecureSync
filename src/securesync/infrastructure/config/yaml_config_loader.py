@@ -35,6 +35,8 @@ class YamlConfigLoader:
             chunk_repository_path=storage_data.get("chunk_repository_path", "chunks"),
             chunk_size=storage_data.get("chunk_size", 4 * 1024 * 1024),
             watch_enabled=storage_data.get("watch_enabled", True),
+            tombstone_reconcile_interval_s=storage_data.get("tombstone_reconcile_interval_s", 3600),
+            tombstone_retention_days=storage_data.get("tombstone_retention_days", 30),
         )
 
         network = NetworkConfig(

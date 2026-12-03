@@ -17,7 +17,7 @@ from securesync.domain.networking import (
     PeerIdentity,
     PeerStatus,
 )
-from tests.doubles import FakeChunkRepository
+from tests.doubles import FakeChunkRepository, FakeTombstoneAckRepository
 
 
 def _peer(device_id: str = "dev-1") -> Peer:
@@ -359,6 +359,7 @@ def _watch_orchestrator(
     device_id: str | None = "watch-device",
     chunk_repository: FakeChunkRepository | None = None,
     delete_propagator: AsyncMock | None = None,
+    tombstone_acks: FakeTombstoneAckRepository | None = None,
 ) -> SyncOrchestrator:
     discovery_use_case = AsyncMock()
     discovery_use_case.list_online_peers.return_value = online_peers or []
@@ -379,6 +380,7 @@ def _watch_orchestrator(
         device_id=device_id,
         chunk_repository=chunk_repository,
         delete_propagator=delete_propagator,
+        tombstone_acks=tombstone_acks,
     )
 
 
@@ -556,6 +558,38 @@ async def test_mark_file_deleted_discards_the_stale_chunk_cache() -> None:
     await orchestrator.mark_file_deleted("gone.txt")
 
     assert [path.name for path in chunk_repository.discarded] == ["gone.txt"]
+
+
+@pytest.mark.asyncio
+async def test_mark_file_deleted_records_the_self_acknowledgement() -> None:
+    """The deleter demonstrably holds no copy — that ack feeds reconciliation (ADR-0030)."""
+    metadata_repo = AsyncMock()
+    metadata_repo.get_file_metadata.return_value = None
+    acks = FakeTombstoneAckRepository()
+    orchestrator = _watch_orchestrator(AsyncMock(), metadata_repo, tombstone_acks=acks)
+
+    await orchestrator.mark_file_deleted("gone.txt")
+
+    assert acks.recorded == [("gone.txt", "watch-device", "applied")]
+
+
+@pytest.mark.asyncio
+async def test_mark_file_deleted_survives_a_failing_ack_store() -> None:
+    """Ack bookkeeping must never break the deletion itself (ADR-0030)."""
+    metadata_repo = AsyncMock()
+    metadata_repo.get_file_metadata.return_value = None
+    acks = FakeTombstoneAckRepository()
+
+    async def exploding_record(path: str, peer_id: str, reason: str) -> None:
+        raise RuntimeError("ack store wedged")
+
+    acks.record_ack = exploding_record  # type: ignore[method-assign]
+    orchestrator = _watch_orchestrator(AsyncMock(), metadata_repo, tombstone_acks=acks)
+
+    await orchestrator.mark_file_deleted("gone.txt")
+
+    saved = metadata_repo.save_file_metadata.await_args.args[0]
+    assert saved.is_deleted is True
 
 
 @pytest.mark.asyncio

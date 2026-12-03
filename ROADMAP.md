@@ -29,19 +29,31 @@
   detection, and pluggable merge strategies (last-writer-wins today).
 - **Metadata** - SQLite-backed store for files, chunks, and version
   history, plus JSON manifests as the chunk cache.
+- **Continuous sync** - the daemon watches its sync directory: a file
+  you create, edit, rename, or move is synced to every online peer the
+  moment it settles, and a file you delete disappears from every online
+  peer too. Peer-driven writes (received pushes, pulls, and applied
+  deletions) are echo-suppressed so they cannot corrupt the version
+  history.
 - **Orchestration** - a sync orchestrator that reacts to discovered peers,
   resolves sync direction per file (PUSH/PULL/CONFLICT/NOOP from version
   vectors), and drives push, pull, and automatic sync.
 - **Push receiver** - an unsolicited pushed chunk is decrypted, written at
   the right offset, and the file is finalized once complete, all without
   a manual step on the receiving side.
-- **Continuous sync** - the daemon watches its sync directory: a file
-  you create, edit, rename, or move is synced to every online peer the
-  moment it settles, and a file you delete disappears from every online
-  peer too — including peers that come online later, and an edit newer
-  than the delete always wins (ADR-0028). Peer-driven writes (received
-  pushes, pulls, and applied deletions) are echo-suppressed so they
-  cannot corrupt the version history.
+- **Deletion propagation** (ADR-0028) - deleting a watched file removes
+  it from every online peer, and from peers that come online later —
+  the tombstone is propagated at discovery time as well. The receiving
+  side decides, from its own lineage: an edit newer than (or concurrent
+  with) the delete is kept, a lineage-less notification is refused, and
+  a directory is never deleted.
+- **Tombstone reconciliation** (ADR-0030) - the periodic pass prunes a
+  tombstone once every holder has acknowledged holding no copy (the
+  peers this device knows about, plus itself) and the youngest
+  acknowledgement is older than the retention window (default 30
+  days). Storage tracks recently deleted paths, not all of them;
+  `storage.tombstone_retention_days: 0` keeps the 1.8 behaviour of
+  never pruning.
 - **Runtime** - YAML configuration, application bootstrap, structured
   logging, graceful shutdown with signal handling, a CLI, and a Docker
   image.
@@ -49,14 +61,11 @@
   peer discovery, one by the filesystem watcher — the latter now also
   proves a deletion propagating to the peer), plus property-based
   tests for the decoders and chunking, and security tests for path
-  traversal, replay, and handshake impersonation. 828 tests, 95%
+  traversal, replay, and handshake impersonation. 858 tests, 95%
   coverage.
 
 ## Next up
 
-- Tombstone reconciliation: tombstones persist in the metadata store
-  forever; a periodic pass could prune ones every peer has
-  acknowledged. Correctness is unaffected; storage is the only cost.
 - Resumable transfers for large files and flaky links.
 - Bandwidth/rate limiting.
 - Per-peer and per-file statistics in the CLI dashboard.

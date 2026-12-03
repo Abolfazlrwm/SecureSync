@@ -65,3 +65,33 @@ def test_compression_can_be_disabled(tmp_path) -> None:
     config = YamlConfigLoader.load(str(config_file))
 
     assert config.network.compression_enabled is False
+
+
+def test_tombstone_reconciliation_defaults(tmp_path) -> None:
+    """ADR-0030 ships enabled: hourly pass, 30-day retention."""
+    config_file = tmp_path / "default.yaml"
+    with open(config_file, "w") as f:
+        f.write("")
+
+    config = YamlConfigLoader.load(str(config_file))
+
+    assert config.storage.tombstone_reconcile_interval_s == 3600
+    assert config.storage.tombstone_retention_days == 30
+
+
+def test_tombstone_reconciliation_can_be_configured_and_disabled(tmp_path) -> None:
+    """Both knobs round-trip from YAML; retention 0 disables pruning."""
+    config_data = {
+        "storage": {
+            "tombstone_reconcile_interval_s": 0,
+            "tombstone_retention_days": 0,
+        }
+    }
+    config_file = tmp_path / "nogc.yaml"
+    with open(config_file, "w") as f:
+        yaml.dump(config_data, f)
+
+    config = YamlConfigLoader.load(str(config_file))
+
+    assert config.storage.tombstone_reconcile_interval_s == 0
+    assert config.storage.tombstone_retention_days == 0

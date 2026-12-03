@@ -37,9 +37,13 @@ that is produced by ``mark_file_deleted`` bumping the local counter;
 the daemon always has a ``device_id``, so an empty vector only arises
 from a misconfigured or hostile sender.
 
-The ack round trip exists for observability, not correctness: the
-receiver has already committed (or refused) by the time it answers,
-so the sender's log line reflects what actually happened on the peer.
+The ack round trip started as observability — the receiver has already
+committed (or refused) by the time it answers, so the sender's log
+line reflects what actually happened on the peer. Since ADR-0030 the
+acknowledgements are also *stored* (when an ack store is wired): every
+``applied``/``already_deleted`` answer, and this device's own
+acknowledgement of a tombstone it applied or created, feeds the
+tombstone reconciliation pass that eventually prunes the tombstone.
 """
 
 from __future__ import annotations
@@ -54,7 +58,7 @@ from securesync.application.received_file_registry import RecentlyReceivedFiles
 from securesync.domain.chunking import ChunkRepository
 from securesync.domain.conflict import VersionVector
 from securesync.domain.manifest_exchange import ManifestExchangeTransport
-from securesync.domain.metadata import FileMetadata, MetadataRepository
+from securesync.domain.metadata import FileMetadata, MetadataRepository, TombstoneAckRepository
 from securesync.domain.networking import Peer
 from securesync.shared.safe_path import UnsafePathError, resolve_within
 
@@ -88,12 +92,22 @@ class PropagateDeletionUseCase:
         device_id: This device's identity. Present in production; the
             tombstone vector is what actually carries the causal
             claim, so this is only used to enrich log lines.
+        ack_store: Where a peer's ``applied``/``already_deleted``
+            acknowledgement is recorded for tombstone reconciliation
+            (ADR-0030). Optional: ``None`` keeps 1.8 behaviour (acks
+            are logged, never stored) for minimal wiring in tests.
     """
 
-    def __init__(self, manifest_exchange: ManifestExchangeTransport, device_id: str | None) -> None:
+    def __init__(
+        self,
+        manifest_exchange: ManifestExchangeTransport,
+        device_id: str | None,
+        ack_store: TombstoneAckRepository | None = None,
+    ) -> None:
         """Initialize with the transport to notify on and this device's identity."""
         self._manifest_exchange = manifest_exchange
         self._device_id = device_id
+        self._ack_store = ack_store
 
     async def propagate(
         self,
@@ -140,6 +154,16 @@ class PropagateDeletionUseCase:
                 continue
             if ack.deleted:
                 applied_count += 1
+                if self._ack_store is not None:
+                    try:
+                        await self._ack_store.record_ack(relative_path, peer.device_id, ack.reason)
+                    except Exception as e:  # noqa: BLE001 — bookkeeping must not break sync
+                        logger.warning(
+                            "tombstone_ack_record_failed",
+                            peer_id=peer.device_id,
+                            relative_path=relative_path,
+                            error=str(e),
+                        )
                 logger.info(
                     "delete_propagated",
                     peer_id=peer.device_id,
@@ -184,6 +208,12 @@ class RemoteDeleteApplier:
             watcher. Recording the path *before* the unlink keeps the
             watcher from treating the removal as a user edit and
             re-propagating this device's own tombstone in a loop.
+        ack_store: Where this device's own "I hold no copy"
+            acknowledgement is recorded for tombstone reconciliation
+            (ADR-0030) — recorded for both ``applied`` and the
+            idempotent ``already_deleted``. Optional: ``None`` keeps
+            1.8 behaviour (no ack bookkeeping) for minimal test
+            wiring.
     """
 
     def __init__(
@@ -193,6 +223,7 @@ class RemoteDeleteApplier:
         sync_root: Path,
         device_id: str | None,
         received_files: RecentlyReceivedFiles | None = None,
+        ack_store: TombstoneAckRepository | None = None,
     ) -> None:
         """Initialize with the stores and guards the policy needs."""
         self._metadata_repo = metadata_repo
@@ -200,6 +231,7 @@ class RemoteDeleteApplier:
         self._sync_root = sync_root
         self._device_id = device_id
         self._received_files = received_files
+        self._ack_store = ack_store
 
     async def handle_delete(
         self, relative_path: str, tombstone_vector: VersionVector
@@ -289,4 +321,14 @@ class RemoteDeleteApplier:
             relative_path=relative_path,
             device_id=self._device_id,
         )
-        return True, APPLIED if not already_deleted else ALREADY_DELETED
+        reason = APPLIED if not already_deleted else ALREADY_DELETED
+        if self._ack_store is not None and self._device_id is not None:
+            try:
+                await self._ack_store.record_ack(relative_path, self._device_id, reason)
+            except Exception as e:  # noqa: BLE001 — bookkeeping must not break the deletion
+                logger.warning(
+                    "tombstone_self_ack_record_failed",
+                    relative_path=relative_path,
+                    error=str(e),
+                )
+        return True, reason

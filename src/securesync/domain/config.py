@@ -51,6 +51,16 @@ class StorageConfig:
     # watcher; ADR-0023 covers the push side). An explicit `false`
     # restores the pre-1.8 behaviour of reacting only to peer discovery.
     watch_enabled: bool = True
+    # Tombstone reconciliation (ADR-0030): how often the daemon runs the
+    # pass that prunes tombstones every peer has acknowledged, in
+    # seconds. 0 disables the periodic pass (pruning off — the 1.8
+    # behaviour of keeping every tombstone forever).
+    tombstone_reconcile_interval_s: int = 3600
+    # Minimum age of the youngest acknowledgement before a
+    # fully-acknowledged tombstone may be pruned, in days. The margin
+    # against a peer that has been offline since before the deletion
+    # rejoining with a stale copy; 0 disables pruning entirely.
+    tombstone_retention_days: int = 30
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,5 +1,6 @@
 """Unit tests for SqliteMetadataRepository."""
 
+import asyncio
 from datetime import UTC, datetime
 
 import pytest
@@ -8,7 +9,10 @@ import pytest_asyncio
 from securesync.domain.chunk import ChunkHash, ChunkMetadata
 from securesync.domain.conflict import VersionVector
 from securesync.domain.metadata import FileMetadata
-from securesync.infrastructure.metadata.sqlite_metadata_repository import SqliteMetadataRepository
+from securesync.infrastructure.metadata.sqlite_metadata_repository import (
+    SqliteMetadataRepository,
+    SqliteTombstoneAckRepository,
+)
 
 
 @pytest_asyncio.fixture
@@ -69,3 +73,110 @@ async def test_delete_file_metadata(repo):
     await repo.delete_file_metadata("f1.txt")
     retrieved = await repo.get_file_metadata("f1.txt")
     assert retrieved is None
+
+
+# ---------------------------------------------------------------------------
+# SqliteTombstoneAckRepository (ADR-0030)
+# ---------------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def ack_repo(tmp_path):
+    db_path = str(tmp_path / "test_tombstone_acks.db")
+    repo = SqliteTombstoneAckRepository(db_path)
+    await repo.connect()
+    yield repo
+    await repo.close()
+
+
+@pytest.mark.asyncio
+async def test_record_and_lookup_ack(ack_repo):
+    await ack_repo.record_ack("gone.txt", "device-b", "applied")
+
+    acks = await ack_repo.acks_for_path("gone.txt")
+
+    assert set(acks) == {"device-b"}
+    assert acks["device-b"].reason == "applied"
+    assert acks["device-b"].file_path == "gone.txt"
+
+
+@pytest.mark.asyncio
+async def test_first_acknowledgement_wins(tmp_path):
+    """Re-confirmation must not refresh the timestamp (ADR-0030's stable clock)."""
+    db_path = str(tmp_path / "first_write_wins.db")
+    repo = SqliteTombstoneAckRepository(db_path)
+    await repo.connect()
+    try:
+        await repo.record_ack("gone.txt", "device-b", "applied")
+        first = (await repo.acks_for_path("gone.txt"))["device-b"].acked_at
+
+        await asyncio.sleep(0.02)
+        await repo.record_ack("gone.txt", "device-b", "already_deleted")
+
+        acks = await repo.acks_for_path("gone.txt")
+        assert acks["device-b"].acked_at == first
+    finally:
+        await repo.close()
+
+
+@pytest.mark.asyncio
+async def test_acks_are_isolated_per_path(ack_repo):
+    await ack_repo.record_ack("gone.txt", "device-b", "applied")
+    await ack_repo.record_ack("other.txt", "device-c", "already_deleted")
+
+    assert set(await ack_repo.acks_for_path("gone.txt")) == {"device-b"}
+    assert set(await ack_repo.acks_for_path("other.txt")) == {"device-c"}
+    assert await ack_repo.acks_for_path("never-seen.txt") == {}
+
+
+@pytest.mark.asyncio
+async def test_forget_path_drops_every_ack_for_that_path(ack_repo):
+    await ack_repo.record_ack("gone.txt", "device-b", "applied")
+    await ack_repo.record_ack("gone.txt", "device-c", "already_deleted")
+    await ack_repo.record_ack("kept.txt", "device-b", "applied")
+
+    await ack_repo.forget_path("gone.txt")
+
+    assert await ack_repo.acks_for_path("gone.txt") == {}
+    assert set(await ack_repo.acks_for_path("kept.txt")) == {"device-b"}
+
+
+@pytest.mark.asyncio
+async def test_acks_persist_across_reconnect(tmp_path):
+    """Acks must survive a daemon restart — they are the durable evidence."""
+    db_path = str(tmp_path / "persist.db")
+    repo = SqliteTombstoneAckRepository(db_path)
+    await repo.connect()
+    await repo.record_ack("gone.txt", "device-b", "applied")
+    await repo.close()
+
+    reopened = SqliteTombstoneAckRepository(db_path)
+    await reopened.connect()
+    try:
+        acks = await reopened.acks_for_path("gone.txt")
+        assert set(acks) == {"device-b"}
+        assert acks["device-b"].reason == "applied"
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_ack_repository_coexists_with_metadata_repository(tmp_path):
+    """Both adapters share one database file (bootstrap wires them that way)."""
+    db_path = str(tmp_path / "shared.db")
+    metadata = SqliteMetadataRepository(db_path)
+    acks = SqliteTombstoneAckRepository(db_path)
+    await metadata.connect()
+    await acks.connect()
+    try:
+        await metadata.save_file_metadata(
+            FileMetadata("gone.txt", VersionVector({"dev-1": 1}), datetime.now(UTC), True)
+        )
+        await acks.record_ack("gone.txt", "dev-2", "applied")
+
+        tombstone = await metadata.get_file_metadata("gone.txt")
+        assert tombstone is not None and tombstone.is_deleted
+        assert set(await acks.acks_for_path("gone.txt")) == {"dev-2"}
+    finally:
+        await metadata.close()
+        await acks.close()

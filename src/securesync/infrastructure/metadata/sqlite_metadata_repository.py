@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 
 import aiosqlite
 import structlog
 
 from securesync.domain.chunk import ChunkHash, ChunkMetadata
 from securesync.domain.conflict import VersionVector
-from securesync.domain.metadata import FileMetadata, MetadataRepository
+from securesync.domain.metadata import (
+    FileMetadata,
+    MetadataRepository,
+    TombstoneAck,
+    TombstoneAckRepository,
+)
 
 logger = structlog.get_logger()
 
@@ -173,6 +178,90 @@ class SqliteMetadataRepository(MetadataRepository):
         """See :meth:`MetadataRepository.rollback`."""
         assert self._connection is not None
         await self._connection.rollback()
+
+    async def close(self) -> None:
+        """Close the database connection."""
+        if self._connection:
+            await self._connection.close()
+            self._connection = None
+
+
+class SqliteTombstoneAckRepository(TombstoneAckRepository):
+    """SQLite backend for per-peer tombstone acknowledgements (ADR-0030).
+
+    Kept beside the metadata store (same database file) because the two
+    answer one question together: "may this tombstone be pruned?".
+    Acks are tiny (path, peer, reason, timestamp) and far fewer than
+    files, so a separate table costs nothing and keeps the schema
+    migration additive — existing databases gain the table on the next
+    connect, nothing else changes.
+
+    Writes use first-write-wins: the timestamp of the *first*
+    confirmation for a ``(file_path, peer_id)`` pair survives, because
+    tombstone propagation re-runs on every peer discovery and a
+    re-confirmation must not push the tombstone's prune date into the
+    future forever.
+    """
+
+    def __init__(self, database_path: str) -> None:
+        self._database_path = database_path
+        self._connection: aiosqlite.Connection | None = None
+
+    async def connect(self) -> None:
+        """Establish connection and initialize schema."""
+        self._connection = await aiosqlite.connect(self._database_path)
+        await self._init_db()
+
+    async def _init_db(self) -> None:
+        """Initialize the database schema."""
+        assert self._connection is not None
+        await self._connection.execute("""
+            CREATE TABLE IF NOT EXISTS tombstone_acks (
+                file_path TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                acked_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (file_path, peer_id)
+            )
+            """)
+        await self._connection.commit()
+
+    async def record_ack(self, file_path: str, peer_id: str, reason: str) -> None:
+        """See :meth:`TombstoneAckRepository.record_ack`."""
+        assert self._connection is not None
+        await self._connection.execute(
+            """
+            INSERT OR IGNORE INTO tombstone_acks (file_path, peer_id, reason, acked_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (file_path, peer_id, reason, datetime.now(UTC).isoformat()),
+        )
+        await self._connection.commit()
+
+    async def acks_for_path(self, file_path: str) -> dict[str, TombstoneAck]:
+        """See :meth:`TombstoneAckRepository.acks_for_path`."""
+        assert self._connection is not None
+        acks: dict[str, TombstoneAck] = {}
+        async with self._connection.execute(
+            "SELECT peer_id, reason, acked_at FROM tombstone_acks WHERE file_path = ?",
+            (file_path,),
+        ) as cursor:
+            async for peer_id, reason, acked_at in cursor:
+                acks[peer_id] = TombstoneAck(
+                    file_path=file_path,
+                    peer_id=peer_id,
+                    reason=reason,
+                    acked_at=datetime.fromisoformat(acked_at),
+                )
+        return acks
+
+    async def forget_path(self, file_path: str) -> None:
+        """See :meth:`TombstoneAckRepository.forget_path`."""
+        assert self._connection is not None
+        await self._connection.execute(
+            "DELETE FROM tombstone_acks WHERE file_path = ?", (file_path,)
+        )
+        await self._connection.commit()
 
     async def close(self) -> None:
         """Close the database connection."""

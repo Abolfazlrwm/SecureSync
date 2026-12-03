@@ -12,6 +12,8 @@ are the equivalents for the ``domain.chunking`` ports.
 equivalents for ``domain.identity``'s ports.
 ``FakeManifestExchangeTransport`` and ``FakeTransferTransport`` are the
 equivalents for the ``domain.transfer`` and ``domain.manifest_exchange`` ports.
+``FakeTombstoneAckRepository`` is the equivalent for the
+``domain.metadata`` tombstone-acknowledgement port (ADR-0030).
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import AsyncIterator, Callable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 from securesync.domain.chunk import Chunk, ChunkAlgorithm, ChunkCollection, ChunkHash
@@ -37,7 +40,12 @@ from securesync.domain.manifest_exchange import (
     ManifestExchangeTransport,
     ManifestWithVersion,
 )
-from securesync.domain.metadata import FileMetadata, MetadataRepository
+from securesync.domain.metadata import (
+    FileMetadata,
+    MetadataRepository,
+    TombstoneAck,
+    TombstoneAckRepository,
+)
 from securesync.domain.networking import Peer
 from securesync.domain.transfer import IncomingPush, TransferTransport
 from securesync.domain.watcher import FileSystemEventObserver, FileWatcher
@@ -374,6 +382,55 @@ class FakeMetadataRepository(MetadataRepository):
 
     async def rollback(self) -> None:
         """No-op: this fake has nothing to transact over."""
+
+
+class FakeTombstoneAckRepository(TombstoneAckRepository):
+    """In-memory fake ``TombstoneAckRepository`` — dicts keyed by path.
+
+    Mirrors the SQLite adapter's first-write-wins semantics: the first
+    acknowledgement for a ``(file_path, peer_id)`` pair wins, later
+    ones are ignored. ``forgotten`` records every path passed to
+    ``forget_path``, so a test can assert the cleanup that must
+    accompany a pruned tombstone, and ``recorded`` keeps every
+    ``record_ack`` call in order so tests can assert *whether* an ack
+    was recorded (e.g. that a refused deletion never produces one).
+    """
+
+    def __init__(self) -> None:
+        """Initialize with an empty store."""
+        self._acks: dict[str, dict[str, TombstoneAck]] = {}
+        self.forgotten: list[str] = []
+        self.recorded: list[tuple[str, str, str]] = []
+
+    async def record_ack(self, file_path: str, peer_id: str, reason: str) -> None:
+        """Record the first ack for ``(file_path, peer_id)``; ignore repeats."""
+        self.recorded.append((file_path, peer_id, reason))
+        peers = self._acks.setdefault(file_path, {})
+        if peer_id not in peers:
+            peers[peer_id] = TombstoneAck(
+                file_path=file_path,
+                peer_id=peer_id,
+                reason=reason,
+                acked_at=datetime.now(UTC),
+            )
+
+    async def acks_for_path(self, file_path: str) -> dict[str, TombstoneAck]:
+        """Return the acks recorded for ``file_path``, keyed by peer id."""
+        return dict(self._acks.get(file_path, {}))
+
+    def seed(self, file_path: str, peer_id: str, reason: str, acked_at: datetime) -> None:
+        """Insert an ack with an explicit timestamp (tests control the clock)."""
+        self._acks.setdefault(file_path, {})[peer_id] = TombstoneAck(
+            file_path=file_path,
+            peer_id=peer_id,
+            reason=reason,
+            acked_at=acked_at,
+        )
+
+    async def forget_path(self, file_path: str) -> None:
+        """Drop every ack for ``file_path`` and remember that it happened."""
+        self._acks.pop(file_path, None)
+        self.forgotten.append(file_path)
 
 
 class FakeManifestExchangeTransport(ManifestExchangeTransport):

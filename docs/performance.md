@@ -21,6 +21,7 @@ for, so it is not the bottleneck.
 | Chunking throughput | `benchmarks/bench_chunking.py` |
 | Encryption speed | `benchmarks/networking_benchmarks.py` |
 | Networking overhead | `benchmarks/networking_benchmarks.py` |
+| Compression savings & CPU cost | `benchmarks/bench_compression.py` |
 
 ## Measured results
 
@@ -37,6 +38,35 @@ for, so it is not the bottleneck.
 |---|---|
 | 100 MB | 386 MB/s |
 | 10 GB | 384 MB/s |
+
+### Wire compression (ADR-0029)
+
+The **savings table is deterministic** — the payloads come from seeded
+generators, so these ratios reproduce byte-identically on any machine:
+
+| Payload shape | Wire ratio | Saved |
+|---|---|---|
+| Source-code-like chunk (4 MiB) | 0.17× | 83.0% |
+| Log-file chunk (4 MiB) | 0.01× | 99.4% |
+| CSV-like chunk (4 MiB) | 0.52× | 48.4% |
+| JPEG-like chunk (4 MiB, incompressible) | 1.00× | 0.0% |
+| Manifest, 256 entries (1 GiB file) | 0.08× | 92.4% |
+
+The incompressible row is the adaptive rule doing its job: the frame
+travels raw with the flag cleared, so bad content costs no wire bytes —
+only the CPU of the attempt, measured below on the development machine
+(median of 10 runs; your hardware will differ, re-run
+`python -m benchmarks.bench_compression` for your numbers):
+
+| Operation (4 MiB source-code chunk) | Throughput |
+|---|---|
+| encode + compress (zlib level 1) | ~153 MB/s |
+| decode + inflate | ~403 MB/s |
+
+At these rates compression does not become the bottleneck before the
+network does on anything slower than gigabit LAN carrying compressible
+data; level 1 over higher levels is that tradeoff made explicit — see
+`core/protocol.py` and the ADR for why.
 
 ### Memory
 

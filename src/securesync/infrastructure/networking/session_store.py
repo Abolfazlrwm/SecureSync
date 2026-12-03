@@ -99,6 +99,14 @@ class PeerSession:
         manifest_port: The peer's manifest-exchange port.
         confirmed: Whether this session is confirmed (role-dependent; see the
             module docstring of the design document).
+        peer_compression: Whether the peer announced, over this session, that
+            it can decompress compressed frames (ADR-0029). Set by the
+            manifest exchange's piggybacked capability announcement; the
+            transport sealing an outbound frame checks it and
+            ``Packet.encode`` then compresses adaptively per frame. Never
+            set by any other path — a v1.8.0 peer never announces, so frames
+            toward it are never compressed, and inbound decompression needs
+            no session state at all (the frame's own ``flags`` describe it).
         created_at: Epoch seconds when the session was created.
         last_activity: Epoch seconds of the last send or receive.
         next_send_counter: The next AEAD counter to allocate (starts at 1).
@@ -114,6 +122,7 @@ class PeerSession:
     transfer_port: int
     manifest_port: int
     confirmed: bool = False
+    peer_compression: bool = False
     created_at: float = field(default_factory=time.time)
     last_activity: float = field(default_factory=time.time)
     next_send_counter: int = 1

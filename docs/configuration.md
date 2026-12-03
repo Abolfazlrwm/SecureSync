@@ -54,6 +54,15 @@ network:
   manifest_port: 8083
   discovery_enabled: true
   mDNS_service_type: "_securesync._tcp.local."
+  # Wire compression (ADR-0029): peers negotiate adaptively over the
+  # manifest exchange, and compressible payloads (source code, logs,
+  # CSVs, manifests) travel with far fewer bytes — measured savings and
+  # CPU cost are in docs/performance.md. Default true. Set false to
+  # send the exact pre-1.9 wire format: no announcement, no compressed
+  # frames in either direction (e.g. on a fast LAN with a slow CPU, or
+  # when frame lengths must not correlate with content compressibility,
+  # see docs/security.md).
+  compression_enabled: true
 
 # "DEBUG", "INFO", "WARNING", "ERROR"
 log_level: "INFO"

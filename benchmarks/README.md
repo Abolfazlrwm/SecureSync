@@ -6,9 +6,11 @@ what's measured, how, and why.
 
 **Status:** populated. `bench_hashing.py` and `bench_chunking.py` cover
 the chunk engine; `bench_handshake.py` and `networking_benchmarks.py`
-cover the handshake and transfer paths. A few committed result files
-(`results_*.txt`) are kept for reference; they are snapshots from one
-machine and should not be read as guarantees.
+cover the handshake and transfer paths; `bench_compression.py` measures
+ADR-0029's wire savings (deterministic, machine-independent) and its CPU
+cost. A few committed result files (`results_*.txt`) are kept for
+reference; they are snapshots from one machine and should not be read as
+guarantees.
 
 ## Running
 

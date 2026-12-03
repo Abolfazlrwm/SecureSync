@@ -42,3 +42,26 @@ def test_load_minimal_config(tmp_path) -> None:
     assert config.profile == RuntimeProfile.PRODUCTION
     assert config.network.port == 8080
     assert config.log_level == "INFO"
+
+
+def test_compression_defaults_to_enabled(tmp_path) -> None:
+    config_file = tmp_path / "default.yaml"
+    with open(config_file, "w") as f:
+        f.write("")
+
+    config = YamlConfigLoader.load(str(config_file))
+
+    assert config.network.compression_enabled is True
+
+
+def test_compression_can_be_disabled(tmp_path) -> None:
+    """`network.compression_enabled: false` opts out of ADR-0029 entirely —
+    the device announces nothing, reads nothing, and sends legacy bytes."""
+    config_data = {"network": {"compression_enabled": False}}
+    config_file = tmp_path / "nocomp.yaml"
+    with open(config_file, "w") as f:
+        yaml.dump(config_data, f)
+
+    config = YamlConfigLoader.load(str(config_file))
+
+    assert config.network.compression_enabled is False

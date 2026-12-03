@@ -260,6 +260,7 @@ async def bootstrap(
         Path(config.storage.sync_directory),
         metadata_lookup=metadata_repo,
         delete_handler=remote_delete_applier.handle_delete,
+        compression_enabled=config.network.compression_enabled,
     )
     await manifest_exchange.start()
     stop_stack.append(manifest_exchange.stop)

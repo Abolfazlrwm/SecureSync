@@ -63,6 +63,7 @@ compressed, optionally encrypted) MessagePack data.
 | `0x10` | `FILE_MANIFEST` | Announces a file and its chunk list |
 | `0x11` | `CHUNK_REQUEST` | Requests one or more chunks by hash |
 | `0x12` | `CHUNK_DATA` | Chunk payload (streamed, may be fragmented — see flag bit 2) |
+| `0x13` | `FILE_DELETE` | Delete notification with the sender's tombstone vector; the receiver decides (ADR-0028) |
 | `0x20` | `HEARTBEAT` | Keep-alive / liveness check |
 | `0x21` | `PEER_LIST` | Gossip of known peers (future: mesh discovery) |
 | `0xF0` | `ERROR` | Structured error response |
@@ -249,6 +250,57 @@ The following are not implemented yet and are tracked for item 1e: a
 transcript-bound signed handshake, an explicit key-confirmation message, and an
 explicit rekey/teardown signal. Untrusting a peer (item 1f) purges every
 session for that peer via `SessionStore.remove_by_peer`.
+
+## Payload compression (ADR-0029)
+
+The inner header's `flags` bit 0 (`PACKET_FLAG_COMPRESSED`, defined as
+`0x01` in `core/protocol.py`) marks the payload as zlib-compressed msgpack.
+This section describes what is implemented today; the header field existed
+from the start, the behaviour is new in ADR-0029.
+
+### On the wire
+
+- `Packet.encode` compresses the msgpack payload **before** computing the
+  CRC, so the CRC protects the compressed bytes as transmitted; the
+  receiver verifies integrity first and inflates only after that check
+  passes. Invalid zlib fails as `PayloadDecompressionError`, never as an
+  opaque msgpack error.
+- Compression is **adaptive per frame**: if zlib does not shrink the
+  payload, the flag is cleared and the raw msgpack bytes travel. A frame
+  never says "compressed" while carrying raw bytes, and an incompressible
+  payload costs no wire bytes — only the CPU of the attempt.
+- Decompression is **bounded** at `MAX_DECOMPRESSED_PAYLOAD` (128 MiB,
+  matching the wire-message ceiling): a frame that expands past the
+  ceiling, fails to terminate within it, or carries trailing bytes after
+  the zlib stream is refused. Compression cannot turn the 4-byte length
+  prefix into a memory-exhaustion vector.
+- The flag lives inside the AEAD boundary (the ciphertext encrypts the
+  whole inner header), so an attacker cannot flip it without breaking
+  authentication; a tampered frame fails AEAD, never mis-decodes.
+
+### Negotiation
+
+A peer announces "I can decompress" with one optional msgpack key on every
+manifest-exchange request and response payload:
+
+```text
+"compression": ["zlib"]
+```
+
+One ordinary exchange enables both directions (the request tells the
+responder, the response tells the requester), and the recorded capability
+lives on the shared `PeerSession`, so chunk pushes on the transfer port
+compress too. A peer that never announces — a v1.8.0 peer, or one with
+`network.compression_enabled: false` — receives the exact pre-0029 wire
+format; msgpack receivers ignore unknown keys, so nothing breaks. zlib
+runs at level 1 (`ZLIB_COMPRESSION_LEVEL`); the reasoning and the
+measurements are in `docs/performance.md` and
+`benchmarks/bench_compression.py`.
+
+Deferred in this area: per-frame algorithm selection when peers announce
+several algorithms (the announcement is already a list, so this is
+additive), and a dedicated `CAPABILITIES` message type if negotiation
+ever needs to happen outside the manifest exchange.
 
 ## Open questions
 

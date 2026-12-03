@@ -46,6 +46,10 @@ from securesync.infrastructure.chunking.file_chunk_repository import (
     collection_from_dict,
     collection_to_dict,
 )
+from securesync.infrastructure.networking.compression import (
+    apply_announced_capabilities,
+    capability_payload,
+)
 from securesync.infrastructure.networking.message_io import (
     _LENGTH_PREFIX_FORMAT,
     MAX_CONCURRENT_CONNECTIONS,
@@ -105,6 +109,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         sync_root: Path,
         metadata_lookup: _MetadataLookup | None = None,
         delete_handler: _DeleteHandler | None = None,
+        compression_enabled: bool = True,
     ) -> None:
         """Initialize the transport.
 
@@ -140,6 +145,16 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                 notifications are answered with ``"no_delete_handler"``
                 and never touch the filesystem — the pre-propagation
                 behavior for peers that can't apply deletes.
+            compression_enabled: Whether this device participates in
+                wire compression (ADR-0029). Enabled, every request this
+                transport sends and every response it builds carries a
+                capability announcement, and announcements from the peer
+                enable adaptive zlib compression on subsequent frames of
+                the shared session — including the transfer port's chunk
+                pushes, which is where the bandwidth actually is.
+                Disabled, the transport sends the exact v1.8.0 wire
+                format: no announcement, no reading of the peer's, no
+                compressed frames in either direction.
         """
         self._own_device_id = own_device_id
         self._listen_host = listen_host
@@ -151,6 +166,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         self._sync_root = sync_root
         self._metadata_lookup = metadata_lookup
         self._delete_handler = delete_handler
+        self._compression_enabled = compression_enabled
         self._active_connections = 0
         self._server: asyncio.Server | None = None
 
@@ -198,7 +214,12 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                 f"no confirmed session for {peer.device_id!r} — a handshake must complete first"
             )
         frame = self._channel.seal(
-            session, PacketType.FILE_MANIFEST, {"relative_path": relative_path}
+            session,
+            PacketType.FILE_MANIFEST,
+            {
+                "relative_path": relative_path,
+                **capability_payload(enabled=self._compression_enabled),
+            },
         )
 
         reader, writer = await asyncio.open_connection(
@@ -212,7 +233,9 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             with contextlib.suppress(ConnectionError):
                 await writer.wait_closed()
 
-        response_packet, _ = self._channel.open(response["envelope"])
+        response_packet, response_session = self._channel.open(response["envelope"])
+        if self._compression_enabled:
+            apply_announced_capabilities(response_session, response_packet.payload)
         if not response_packet.payload["found"]:
             return None
 
@@ -244,7 +267,11 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             raise NoSessionError(
                 f"no confirmed session for {peer.device_id!r} — a handshake must complete first"
             )
-        payload = {"relative_path": relative_path, "chunk_hashes": chunk_hashes}
+        payload = {
+            "relative_path": relative_path,
+            "chunk_hashes": chunk_hashes,
+            **capability_payload(enabled=self._compression_enabled),
+        }
         frame = self._channel.seal(session, PacketType.CHUNK_REQUEST, payload)
 
         reader, writer = await asyncio.open_connection(
@@ -258,7 +285,9 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             with contextlib.suppress(ConnectionError):
                 await writer.wait_closed()
 
-        response_packet, _ = self._channel.open(response["envelope"])
+        response_packet, response_session = self._channel.open(response["envelope"])
+        if self._compression_enabled:
+            apply_announced_capabilities(response_session, response_packet.payload)
         for chunk_payload in response_packet.payload["chunks"]:
             yield self._chunk_from_payload(chunk_payload)
 
@@ -293,6 +322,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         payload = {
             "relative_path": relative_path,
             "version": {"counters": dict(tombstone_vector.counters)},
+            **capability_payload(enabled=self._compression_enabled),
         }
         frame = self._channel.seal(session, PacketType.FILE_DELETE, payload)
 
@@ -307,7 +337,9 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             with contextlib.suppress(ConnectionError):
                 await writer.wait_closed()
 
-        response_packet, _ = self._channel.open(response["envelope"])
+        response_packet, response_session = self._channel.open(response["envelope"])
+        if self._compression_enabled:
+            apply_announced_capabilities(response_session, response_packet.payload)
         if response_packet.header.packet_type is not PacketType.FILE_DELETE:
             raise ProtocolError(
                 f"expected FILE_DELETE acknowledgement, got {response_packet.header.packet_type}"
@@ -334,6 +366,13 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             # The session comes from the frame's authenticated session_id, not
             # from any device_id the requester claims.
             request_packet, session = self._channel.open(request["envelope"])
+            # The requester's announcement rides on the request payload
+            # (ADR-0029): from here on this device may compress frames it
+            # sends over this session — the response below included. A
+            # v1.8.0 requester sends no announcement, so nothing changes
+            # for it.
+            if self._compression_enabled:
+                apply_announced_capabilities(session, request_packet.payload)
 
             if request_packet.header.packet_type == PacketType.CHUNK_REQUEST:
                 response_payload = self._build_chunk_response(request_packet.payload)
@@ -345,7 +384,17 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                 response_payload = await self._build_manifest_response(request_packet.payload)
                 response_type = PacketType.FILE_MANIFEST
 
-            response_frame = self._channel.seal(session, response_type, response_payload)
+            response_frame = self._channel.seal(
+                session,
+                response_type,
+                {
+                    **response_payload,
+                    # Announce this device's own decompression capability so
+                    # the requester may compress toward us (ADR-0029). A
+                    # v1.8.0 requester ignores the unknown msgpack key.
+                    **capability_payload(enabled=self._compression_enabled),
+                },
+            )
             await self._write_message(writer, {"envelope": response_frame})
         except (
             asyncio.IncompleteReadError,

@@ -112,5 +112,6 @@ nav:
       - adr/0026-push-receiver.md
       - adr/0027-handshake-transcript-binding-gap.md
       - adr/0028-delete-propagation.md
+      - adr/0029-compression-before-encryption.md
 
 strict: true

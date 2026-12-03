@@ -7,6 +7,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Wire compression (ADR-0029): peers negotiate adaptively over the
+  manifest exchange and compressible payloads — chunk pushes, manifests,
+  chunk responses — travel with far fewer bytes. Compress-then-encrypt,
+  with the compressed flag inside the AEAD-authenticated inner header so
+  the frame is self-describing and the receiver keys decompression off
+  the frame itself (no ordering races across the two ports'
+  independent connections). Compression is adaptive per frame: a payload
+  zlib does not shrink travels raw, so incompressible data costs no wire
+  bytes. Decompression is bounded at 128 MiB — a compressed frame that
+  inflates past the ceiling, fails to terminate within it, or carries
+  trailing bytes is refused before msgpack ever sees the bytes, so the
+  4-byte length prefix cannot become a zlib-bomb vector. Negotiation
+  rides one optional msgpack key on existing manifest-exchange payloads,
+  so v1.8.0 peers interoperate unchanged and mixed configurations
+  degrade gracefully to the exact pre-1.9 wire format per session; no
+  protocol version bump. Measured (deterministic, seeded payloads):
+  83–99% fewer wire bytes on text-like 4 MiB chunks, 92% on manifests,
+  0% on incompressible data; CPU ~153 MB/s to compress, ~403 MB/s to
+  inflate at zlib level 1. Disable with
+  `network.compression_enabled: false`.
+- A `benchmarks/bench_compression.py` benchmark (registered with
+  `python -m benchmarks`) measuring the real `Packet.encode` path: the
+  deterministic wire-savings table above plus the CPU throughput, so the
+  numbers in `docs/performance.md` stay reproducible rather than
+  transcribed.
 - Deletion propagation (ADR-0028): deleting a watched file now removes
   it from every online peer, and from peers that come online later —
   the tombstone is propagated at discovery time as well. The receiving

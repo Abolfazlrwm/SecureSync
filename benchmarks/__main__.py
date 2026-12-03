@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import argparse
 
-from benchmarks import bench_chunking, bench_hashing
+from benchmarks import bench_chunking, bench_compression, bench_hashing
 
 #: Every benchmark module registered with the suite, in run order. Add
 #: a new `bench_<module>.py` here so `make benchmark` picks it up (see
 #: `benchmarks/README.md` "Adding a new benchmark"). Each module must
 #: expose `main(argv: list[str] | None = None) -> None`.
-_BENCHMARKS = (bench_hashing, bench_chunking)
+_BENCHMARKS = (bench_hashing, bench_chunking, bench_compression)
 
 
 def main() -> None:

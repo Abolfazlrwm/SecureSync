@@ -3,6 +3,16 @@
 All notable changes to this project are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- The Release workflow creates GitHub releases with an explicit title.
+  The 1.8.0 release came out untitled because newer `gh` versions no
+  longer default the title to the tag name; the release page showed the
+  tag instead. Future releases carry `v<version>` as their title
+  directly, and the workflow no longer depends on `gh`'s defaults.
+
 ## [1.8.0] - 2026-12-03
 
 ### Added

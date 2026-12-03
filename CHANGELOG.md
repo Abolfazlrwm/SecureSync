@@ -72,6 +72,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   limiter; sleeping on the receiving side would only buffer delay.
   The default of 0 constructs no limiter at all — the hot path is
   byte-for-byte the unthrottled one.
+- `securesync status [--files]`: a read-only view of this device's
+  sync state. It opens the metadata database in SQLite read-only mode
+  (never disturbing a running daemon's writes), the chunk cache, and
+  the trust store, and reports tracked files (live vs tombstoned),
+  tombstone acknowledgement ages, per-file chunk baselines and version
+  vectors with `--files`, storage usage per directory, the network
+  settings that shaped the last transfer (discovery, compression,
+  bandwidth limit), and the trusted peers. What it deliberately does
+  not show is which peers are online right now — that state lives
+  inside the running daemon process and is logged there, not guessed
+  at from another process.
 
 ### Fixed
 

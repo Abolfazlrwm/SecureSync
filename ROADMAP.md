@@ -63,17 +63,23 @@
 - **Runtime** - YAML configuration, application bootstrap, structured
   logging, graceful shutdown with signal handling, a CLI, and a Docker
   image.
+- **CLI status** - `securesync status [--files]` reads the metadata
+  store (read-only SQLite), the chunk cache, and the trust store, and
+  reports per-file statistics (chunk baselines, version vectors,
+  tombstone state), tombstone acknowledgement ages (ADR-0030), storage
+  usage, and the network settings that shaped the last transfer. Live
+  per-peer session state stays in the daemon process and is logged
+  there, not guessed at from the CLI.
 - **Verification** - two end-to-end tests over real TCP (one driven by
   peer discovery, one by the filesystem watcher — the latter now also
   proves a deletion propagating to the peer), plus property-based
   tests for the decoders and chunking, and security tests for path
-  traversal, replay, and handshake impersonation. 874 tests, 95%
+  traversal, replay, and handshake impersonation. 881 tests, 95%
   coverage.
 
 ## Next up
 
 - Resumable transfers for large files and flaky links.
-- Per-peer and per-file statistics in the CLI dashboard.
 
 ## Out of scope for now
 

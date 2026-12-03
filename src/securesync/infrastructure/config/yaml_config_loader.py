@@ -46,6 +46,7 @@ class YamlConfigLoader:
             transfer_port=network_data.get("transfer_port", 8082),
             manifest_port=network_data.get("manifest_port", 8083),
             compression_enabled=network_data.get("compression_enabled", True),
+            bandwidth_limit_mib_s=float(network_data.get("bandwidth_limit_mib_s", 0.0)),
         )
 
         return Configuration(

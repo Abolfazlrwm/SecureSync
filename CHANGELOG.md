@@ -53,6 +53,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the protection is the application-layer X25519/AEAD scheme in
   docs/security.md. The page now says so, and describes what a running
   daemon actually does.
+- SECURITY.md's supported-versions table named the 1.6.x line; the
+  latest release line is 1.7.x.
+
+### Changed
+
+- The CI workflow pins its token permissions to `contents: read`. The
+  repository default was already read-only; the workflow now enforces
+  it itself, so loosening the repo default cannot silently widen CI.
 
 ### Removed
 

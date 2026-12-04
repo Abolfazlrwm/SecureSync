@@ -3,6 +3,22 @@
 All notable changes to this project are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- The README's Known Limitations still described the pre-1.9.0 world:
+  it said tombstone reconciliation was roadmap work and that
+  compression, resumable transfers, and bandwidth limiting did not
+  exist — all four shipped in 1.9.0. The section now states what is
+  actually true (the retention-window edge case for a peer offline
+  longer than 30 days, the edit-wins rule, the plaintext-on-disk nature
+  of parked resume state), the Features list gains the resumable
+  transfers and `securesync status` entries it was missing, and the
+  installation section mentions the SBOM asset. The landing page now
+  presents the same capabilities, and ADR-0028's "tombstone growth is
+  roadmap work" paragraph points to ADR-0030, which resolved it.
+
 ## [1.9.0] - 2026-12-04
 
 ### Added

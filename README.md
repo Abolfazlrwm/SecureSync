@@ -91,6 +91,13 @@ flowchart LR
 - SQLite for metadata: files, chunks, version history
 - A push receiver that reconstructs incoming files without any manual
   step on the receiving side
+- Resumable transfers (ADR-0032): an interrupted push — dropped
+  connection, daemon restart, peer reboot — continues where it stopped;
+  a retry after a drop at 75% of a 48 MiB file re-sends 12 MiB, not
+  48 MiB (measured in benchmarks/bench_resume.py, not asserted)
+- A `securesync status` command that reports this device's sync state,
+  chunk baselines, tombstone acknowledgement ages, storage usage, and
+  the network settings that shaped the last transfer
 - A `securesync` CLI (init / config / status / peers / sync / pull / daemon
   / trust) and YAML configuration with graceful shutdown
 - 913 tests at 95% line coverage, property-based tests for the decoders
@@ -104,7 +111,8 @@ Requires Python 3.12 or newer.
 ### From a release
 
 Each [release](https://github.com/Abolfazlrwm/SecureSync/releases)
-carries a wheel, an sdist, and a `SHA256SUMS.txt` checksum file:
+carries a wheel, an sdist, a CycloneDX SBOM, and a `SHA256SUMS.txt`
+checksum file:
 
 ```bash
 # verify the download, then install
@@ -139,6 +147,9 @@ securesync config
 
 # List known peers and their trust status
 securesync peers
+
+# Inspect this device's sync state (files, storage, network settings)
+securesync status
 
 # Start the sync daemon: discovers peers over mDNS, watches the sync
 # directory, and syncs files the moment they change or a peer appears
@@ -203,10 +214,13 @@ next, and what is deliberately out of scope.
 ## Known Limitations
 
 - Deletions propagate to online peers (and to peers that join later),
-  but a peer that *edited* the file since before the delete reached it
-  keeps its copy — the edit wins (docs/adr/0028-delete-propagation.md).
-  Tombstones accumulate in the metadata store; a reconciliation pass
-  that prunes them is roadmap work.
+  and tombstones are pruned once every holder has acknowledged the
+  deletion and the retention window (30 days by default) has passed
+  (docs/adr/0030-tombstone-reconciliation.md). A peer that stays
+  offline longer than that window may resurface its stale copy when it
+  returns, and a peer that *edited* the file since before the delete
+  reached it keeps its copy — the edit wins
+  (docs/adr/0028-delete-propagation.md).
 - An edit made within ~10 seconds after a peer-driven write to the
   *same* file is suppressed by the watcher's echo filter and syncs on
   its next event (see docs/configuration.md's `watch_enabled`).
@@ -214,7 +228,11 @@ next, and what is deliberately out of scope.
   whose daemon also watches the directory cannot be echoed-suppressed
   (the registry lives in the daemon process); the daemon will treat
   the pulled file as a local edit. Pushes are unaffected.
-- No compression, resumable transfers, or bandwidth limiting yet.
+- Resumable transfers park partial assemblies on the receiving side;
+  parked state is bounded by `storage.resume_retention_days` (default
+  7, 0 = off) but is plaintext on disk — the bytes are file content
+  already received, not secrets beyond what the sync directory itself
+  holds (docs/adr/0032-resumable-transfers.md).
 - The handshake is a custom SIGMA-style protocol built on audited
   primitives from the `cryptography` library. The primitives are audited;
   the protocol composition is not.

@@ -117,3 +117,33 @@ def test_bandwidth_limit_round_trips_from_yaml(tmp_path) -> None:
     config = YamlConfigLoader.load(str(config_file))
 
     assert config.network.bandwidth_limit_mib_s == 2.5
+
+
+def test_chunking_strategy_defaults_to_fixed(tmp_path) -> None:
+    """ADR-0033 ships opt-in: absent keys mean today's fixed-size chunking."""
+    config_file = tmp_path / "default.yaml"
+    with open(config_file, "w") as f:
+        f.write("")
+
+    config = YamlConfigLoader.load(str(config_file))
+
+    assert config.storage.chunking_strategy == "fixed"
+    assert config.storage.cdc_avg_chunk_size == 1024 * 1024
+
+
+def test_chunking_strategy_round_trips_from_yaml(tmp_path) -> None:
+    """Both content-defined keys round-trip from YAML."""
+    config_data = {
+        "storage": {
+            "chunking_strategy": "content-defined",
+            "cdc_avg_chunk_size": 512 * 1024,
+        }
+    }
+    config_file = tmp_path / "cdc.yaml"
+    with open(config_file, "w") as f:
+        yaml.dump(config_data, f)
+
+    config = YamlConfigLoader.load(str(config_file))
+
+    assert config.storage.chunking_strategy == "content-defined"
+    assert config.storage.cdc_avg_chunk_size == 512 * 1024

@@ -67,6 +67,12 @@ flowchart LR
   peer
 - Streaming chunking with SHA-256 content addressing, so only the chunks
   that changed since the last baseline cross the network
+- Optional content-defined chunking (`storage.chunking_strategy:
+  "content-defined"`, ADR-0033): boundaries follow the bytes instead of
+  absolute offsets, so an insertion near a file's start re-sends the
+  region around it — 11.5% of an 8 MiB file instead of 100% — at the
+  cost of pure-Python per-byte CPU (~200× slower than fixed, measured
+  in benchmarks/bench_cdc.py); fixed-size chunking stays the default
 - Peer-negotiated wire compression (zlib, compress-then-encrypt): text
   and structured files travel with far fewer bytes, incompressible data
   costs nothing, decompression is bomb-guarded, and older peers keep the
@@ -100,7 +106,7 @@ flowchart LR
   the network settings that shaped the last transfer
 - A `securesync` CLI (init / config / status / peers / sync / pull / daemon
   / trust) and YAML configuration with graceful shutdown
-- 913 tests at 95% line coverage, property-based tests for the decoders
+- 938 tests at 95% line coverage, property-based tests for the decoders
   and the chunk engine, and a security suite covering path traversal,
   replay, and handshake impersonation
 

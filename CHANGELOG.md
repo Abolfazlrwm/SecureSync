@@ -5,6 +5,35 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Content-defined chunking (ADR-0033): an opt-in second strategy on the
+  `ChunkingStrategy` port ADR-0007 reserved. `storage.chunking_strategy:
+  "content-defined"` cuts where a rolling gear fingerprint over the
+  actual bytes crosses a threshold (FastCDC-style normalized chunking,
+  `storage.cdc_avg_chunk_size` targeting the mean), so edits that shift
+  a file's layout — a header inserted near the top, a rename-with-edit
+  of a growing log — re-send only the region around the edit instead of
+  every chunk behind it. On the benchmark's seeded 8 MiB file, a 1 KiB
+  insertion at the start re-sends 11.5% of the file instead of 100%
+  (fixed 4 MiB chunks), and a 64 KiB overwrite re-sends 8.6% instead of
+  50% — measured through the real `StreamingChunkReader` path in
+  `benchmarks/bench_cdc.py`, deterministic and portable. The price is
+  honest pure-Python per-byte CPU: ~4.6 MB/s versus ~1 GB/s for fixed
+  boundaries (~200×), which is why fixed-size remains the default and
+  the strategy is one config line away. The gear table is expanded at
+  import from a fixed seed (splitmix64), so two peers chunk identical
+  bytes identically without coordinating; mixed-strategy peers
+  interoperate unchanged (chunks stay content-addressed; the delta
+  exchange just finds fewer shared hashes); no protocol change; the
+  manifest fingerprint (ADR-0032) works identically for content-defined
+  layouts. Switching a deployment between strategies re-chunks every
+  baseline at its next sync — correct by construction, but the first
+  transfer pays for the whole file again. A factory
+  (`build_chunking_strategy`) builds the daemon's and the one-shot
+  CLI's strategies from the same config keys so the two paths cannot
+  drift.
+
 ### Fixed
 
 - The README's Known Limitations still described the pre-1.9.0 world:

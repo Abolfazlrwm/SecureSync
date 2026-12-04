@@ -35,12 +35,12 @@ from securesync.domain.conflict import VersionVector
 from securesync.domain.manifest_exchange import PartialInventory
 from securesync.domain.sync_direction import SyncDirectionResolver
 from securesync.domain.transfer import TransferTransport
+from securesync.infrastructure.chunking import build_chunking_strategy
 from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
 from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
 from securesync.infrastructure.chunking.partial_transfer_registry import PartialTransferRegistry
 from securesync.infrastructure.chunking.sha256_hash_provider import SHA256HashProvider
 from securesync.infrastructure.chunking.streaming_chunk_reader import (
-    FixedSizeChunkingStrategy,
     StreamingChunkReader,
 )
 from securesync.infrastructure.config.yaml_config_loader import YamlConfigLoader
@@ -242,7 +242,11 @@ async def bootstrap(
     # The local chunk manifests peers request are the same store
     # ComputeDeltaUseCase already reads baselines from (ADR-0010: this
     # repository already is SecureSync's persistent manifest store).
-    chunking_strategy = FixedSizeChunkingStrategy(chunk_size=config.storage.chunk_size)
+    chunking_strategy = build_chunking_strategy(
+        config.storage.chunking_strategy,
+        chunk_size=config.storage.chunk_size,
+        cdc_avg_chunk_size=config.storage.cdc_avg_chunk_size,
+    )
     chunk_repository = FileChunkRepository(storage_dir=storage_dir / "chunks")
 
     # The file-sync pipeline (manifest exchange + delta + transfer +

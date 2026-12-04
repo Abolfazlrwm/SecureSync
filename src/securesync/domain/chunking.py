@@ -28,14 +28,14 @@ class ChunkingStrategy(ABC):
     I/O; a strategy never reads from disk itself. Instead the reader
     feeds it the bytes accumulated so far for the chunk currently being
     assembled, and the strategy answers how many of those leading bytes
-    belong to that chunk. This pull-based split is what lets a future
-    content-defined strategy — ``RollingHashChunkingStrategy``,
-    ``RabinFingerprintChunkingStrategy``, ``FastCDCChunkingStrategy``,
-    all of which must inspect actual byte content to choose a cut point
-    — be added as a new adapter with zero change to ``ChunkReader`` or
-    to any application/domain code that depends on this port. Only
-    ``FixedSizeChunkingStrategy`` (infrastructure) is implemented;
-    see ADR-0007.
+    belong to that chunk. This pull-based split is what let the
+    content-defined strategy — which must inspect actual byte content to
+    choose a cut point — be added as a new adapter with zero change to
+    ``ChunkReader`` or to any application/domain code that depends on
+    this port. Two strategies are implemented (infrastructure):
+    ``FixedSizeChunkingStrategy`` and
+    ``ContentDefinedChunkingStrategy`` (ADR-0033); see ADR-0007 for the
+    original split and ADR-0033 for the second adapter's tradeoffs.
     """
 
     @abstractmethod

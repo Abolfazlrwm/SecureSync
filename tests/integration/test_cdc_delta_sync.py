@@ -130,6 +130,26 @@ async def _wait_for_file(path: Path, expected: bytes) -> None:
     raise AssertionError(f"{path} did not arrive with the expected bytes within {_SYNC_TIMEOUT}s")
 
 
+async def _wait_for_baseline(storage_dir: Path, file_path: Path) -> None:
+    """Wait until the device's chunk baseline for `file_path` is saved.
+
+    The file is renamed into place one step before its baseline is
+    hashed and recorded, and a pull that arrives in between sees an
+    empty manifest — a race only a test is fast enough to hit (the
+    same guard test_explicit_sync uses).
+    """
+    from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
+
+    repo = FileChunkRepository(storage_dir=storage_dir / "chunks")
+    elapsed = 0.0
+    while elapsed < _SYNC_TIMEOUT:
+        if await asyncio.to_thread(repo.load, file_path) is not None:
+            return
+        await asyncio.sleep(_POLL_INTERVAL)
+        elapsed += _POLL_INTERVAL
+    raise AssertionError(f"baseline for {file_path} was not recorded within {_SYNC_TIMEOUT}s")
+
+
 class TestCdcDeltaSync:
     """A length-changing edit under CDC must sync correctly, not corrupt."""
 
@@ -152,6 +172,7 @@ class TestCdcDeltaSync:
                 assert first[0].error is None
                 assert first[0].transferred_count > 1, "the seed push should be a full push"
                 await _wait_for_file(sync_b / "report.md", _REPORT_BODY)
+                await _wait_for_baseline(tmp_path / "device-b" / "storage", sync_b / "report.md")
 
                 # The edit: 1 KiB inserted at the very start — the worst
                 # case for fixed boundaries (everything re-sends) and
@@ -198,6 +219,7 @@ class TestCdcDeltaSync:
                 )
                 assert pushed[0].error is None
                 await _wait_for_file(sync_a / "report.md", _REPORT_BODY)
+                await _wait_for_baseline(tmp_path / "device-a" / "storage", sync_a / "report.md")
 
                 # The pulling side's local copy diverges: an insertion
                 # shifts every chunk behind it while their digests —

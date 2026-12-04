@@ -32,10 +32,12 @@ from securesync.application.use_cases.transfer_chunks import (
 )
 from securesync.domain.chunk import ChunkCollection
 from securesync.domain.conflict import VersionVector
+from securesync.domain.manifest_exchange import PartialInventory
 from securesync.domain.sync_direction import SyncDirectionResolver
 from securesync.domain.transfer import TransferTransport
 from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
 from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
+from securesync.infrastructure.chunking.partial_transfer_registry import PartialTransferRegistry
 from securesync.infrastructure.chunking.sha256_hash_provider import SHA256HashProvider
 from securesync.infrastructure.chunking.streaming_chunk_reader import (
     FixedSizeChunkingStrategy,
@@ -255,6 +257,16 @@ async def bootstrap(
     # into a bogus conflict (see received_file_registry's docstring).
     recently_received = RecentlyReceivedFiles()
 
+    # ADR-0032: persistence for parked partial transfers. `resume_
+    # retention_days: 0` opts out entirely — no registry is built, the
+    # receiver keeps the exact pre-1.9 discard-on-interrupt behaviour.
+    partial_registry = None
+    if config.storage.resume_retention_days > 0:
+        partial_registry = PartialTransferRegistry(
+            storage_dir / "partial_transfers.json",
+            retention_days=config.storage.resume_retention_days,
+        )
+
     async def _build_manifest_from_disk(path: Path) -> ChunkCollection:
         """Rebuild a completed file's manifest from its bytes on disk.
 
@@ -277,6 +289,7 @@ async def bootstrap(
         chunk_repository=chunk_repository,
         manifest_builder=_build_manifest_from_disk,
         received_files=recently_received,
+        partial_registry=partial_registry,
     )
     receive_pushes_task = asyncio.create_task(receive_pushed_files_use_case.run_forever())
 
@@ -292,6 +305,21 @@ async def bootstrap(
         received_files=recently_received,
         ack_store=tombstone_acks,
     )
+
+    def _partial_inventory(relative_path: str) -> PartialInventory | None:
+        """Report this device's parked partial for a file (ADR-0032).
+
+        The manifest exchange asks this on every manifest request, so a
+        peer whose push was interrupted learns which chunk indices are
+        already here and re-sends only the missing ones.
+        """
+        if partial_registry is None:
+            return None
+        parked = partial_registry.get(relative_path)
+        if parked is None:
+            return None
+        return PartialInventory(fingerprint=parked.fingerprint, indices=frozenset(parked.indices))
+
     manifest_exchange = TcpManifestExchangeTransport(
         device_id,
         _LISTEN_HOST,
@@ -303,6 +331,7 @@ async def bootstrap(
         metadata_lookup=metadata_repo,
         delete_handler=remote_delete_applier.handle_delete,
         compression_enabled=config.network.compression_enabled,
+        partial_inventory_provider=_partial_inventory,
     )
     await manifest_exchange.start()
     stop_stack.append(manifest_exchange.stop)

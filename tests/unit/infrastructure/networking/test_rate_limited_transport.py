@@ -87,12 +87,19 @@ async def test_send_chunk_forwards_all_arguments() -> None:
         relative_path="docs/report.md",
         total_chunks=7,
         version_vector=VersionVector({"device-a": 3}),
+        # ADR-0032: the resume keys must reach the inner transport too.
+        manifest_fingerprint="deadbeef",
+        push_id="attempt-1",
     )
 
     _, sent_chunk, path, total = inner.sent[0]
     assert sent_chunk is chunk
     assert path == "docs/report.md"
     assert total == 7
+    assert inner.last_resume_keys == {
+        "manifest_fingerprint": "deadbeef",
+        "push_id": "attempt-1",
+    }
 
 
 async def test_request_chunks_acquires_each_yielded_chunk() -> None:
@@ -174,6 +181,8 @@ async def test_submits_are_ordered_after_the_acquire() -> None:
             relative_path: str,
             total_chunks: int,
             version_vector: VersionVector | None = None,
+            manifest_fingerprint: str | None = None,
+            push_id: str | None = None,
         ) -> None:
             order.append("send")
             await super().send_chunk(
@@ -182,6 +191,8 @@ async def test_submits_are_ordered_after_the_acquire() -> None:
                 relative_path=relative_path,
                 total_chunks=total_chunks,
                 version_vector=version_vector,
+                manifest_fingerprint=manifest_fingerprint,
+                push_id=push_id,
             )
 
     wrapped = RateLimitedTransferTransport(

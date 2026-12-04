@@ -31,6 +31,30 @@ from securesync.domain.networking import Peer
 
 
 @dataclass(frozen=True, slots=True)
+class PartialInventory:
+    """A peer's report of the partial transfer it currently holds for a file.
+
+    Served alongside a manifest response (ADR-0032): when the peer is
+    mid-way through assembling this file from an interrupted push, the
+    response describes what it already holds, so the sender can
+    re-transmit only the chunks that are actually missing instead of
+    the whole file. ``fingerprint`` is the manifest fingerprint the
+    interrupted push declared — a sender whose own fingerprint differs
+    must ignore the inventory entirely, because the parked bytes
+    belong to a different layout of the file.
+
+    Attributes:
+        fingerprint: The manifest fingerprint of the parked partial's
+            layout.
+        indices: The chunk indices the peer has already received and
+            verified for that layout.
+    """
+
+    fingerprint: str
+    indices: frozenset[int]
+
+
+@dataclass(frozen=True, slots=True)
 class ManifestWithVersion:
     """A peer's manifest paired with the VersionVector that describes its lineage.
 
@@ -40,10 +64,16 @@ class ManifestWithVersion:
             causal history. ``None`` means the peer has the file but
             no recorded version (e.g. a peer that doesn't track
             version vectors).
+        partial: The peer's partial-transfer inventory for this file
+            (ADR-0032), or ``None`` when the peer holds no partial
+            for it — the answer of peers without resumable-transfer
+            support, and of any request for a file that is not
+            mid-assembly.
     """
 
     collection: ChunkCollection
     version: VersionVector | None
+    partial: PartialInventory | None = None
 
 
 @dataclass(frozen=True, slots=True)

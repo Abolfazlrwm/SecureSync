@@ -83,6 +83,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   not show is which peers are online right now — that state lives
   inside the running daemon process and is logged there, not guessed
   at from another process.
+- Resumable transfers (ADR-0032): a push that is interrupted — a
+  dropped connection, a daemon restart, a peer reboot — no longer
+  throws away everything the receiver had assembled. The sender now
+  declares a deterministic manifest fingerprint and a per-attempt push
+  id on every chunk (two optional msgpack keys; legacy senders send
+  neither and are unaffected, no protocol version bump), and the
+  receiver parks the partial assembly — bytes and bookkeeping — in a
+  persisted registry instead of discarding it on the 300 s inactivity
+  timeout or at shutdown. A retry whose fingerprint matches continues
+  the parked partial: duplicate chunks are acknowledged without being
+  rewritten, and progress survives restarts within the retention
+  window (`storage.resume_retention_days`, default 7 days; 0 disables
+  the feature and restores the exact pre-1.9 behaviour). The manifest
+  exchange additionally reports the parked progress back to the
+  file's sender, so the retry carries only the chunks that are
+  actually missing — measured (deterministic): a retry after a drop at
+  75% of a 48 MiB file re-sends 12 MiB instead of the full 48 MiB;
+  the per-chunk cost of parking progress is ~0.3 ms. A finalize-time
+  destination guard refuses the commit when the file changed
+  underneath the transfer (a concurrent pull or local edit), turning a
+  pre-existing torn-write race into a logged refusal the sync loop
+  reconciles. `securesync status` shows parked transfers. Benchmarked
+  in `benchmarks/bench_resume.py`; wire format documented in
+  `docs/protocol.md`.
 
 ### Fixed
 

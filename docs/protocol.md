@@ -302,6 +302,38 @@ several algorithms (the announcement is already a list, so this is
 additive), and a dedicated `CAPABILITIES` message type if negotiation
 ever needs to happen outside the manifest exchange.
 
+## Resumable pushes (ADR-0032)
+
+A chunk push is fire-and-forget, so an interrupted transfer used to
+throw away everything the receiver had already assembled. Two optional
+msgpack keys on the `CHUNK_DATA` payload — always sent together, and
+only by senders that participate — turn a retry into a continuation:
+
+```text
+"manifest_fingerprint": "<64-hex sha256 over the file's full layout>"
+"push_id":              "<one attempt's identifier>"
+```
+
+The fingerprint is deterministic over the *complete* manifest (per
+chunk, in index order: index, offset, size, content digest, plus the
+total size). It deliberately excludes the local source path and chunk
+IDs, which differ between peers manifesting identical bytes. The
+receiver uses it to decide whether an arriving push continues a
+partial it is already holding (match → resume, duplicates are
+acknowledged without being rewritten) or describes a changed file
+(mismatch → discard the stale partial and start fresh). The push ID
+bounds each attempt, so a retry that re-sends a filtered subset
+finalizes on its own declaration.
+
+The manifest exchange rides one more optional pair, from the receiver
+side — `partial_fingerprint` and `partial_indices` — describing the
+parked progress for the requested file. A sender whose own fingerprint
+matches skips those chunk indices entirely; this is what turns
+"the receiver kept its bytes" into "the wire carries only the missing
+bytes". Peers that never send the chunk keys get today's behaviour
+byte-for-byte, and a peer receiving them without understanding them
+ignores the keys — no protocol version bump, in either direction.
+
 ## Open questions
 
 - Exact fragment reassembly strategy for `CHUNK_DATA` on very large files.

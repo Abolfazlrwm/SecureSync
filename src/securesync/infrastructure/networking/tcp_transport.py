@@ -150,6 +150,8 @@ class TcpTransferTransport(TransferTransport):
         relative_path: str,
         total_chunks: int,
         version_vector: VersionVector | None = None,
+        manifest_fingerprint: str | None = None,
+        push_id: str | None = None,
     ) -> None:
         """Encrypt a chunk and send it to a peer over a short-lived TCP connection.
 
@@ -159,9 +161,14 @@ class TcpTransferTransport(TransferTransport):
             relative_path: The file this chunk belongs to, relative to
                 the sync root — see `IncomingPush` for why the
                 receiving side needs this alongside the chunk itself.
-            total_chunks: How many chunks make up the complete file.
+            total_chunks: How many chunks this push attempt declares.
             version_vector: This device's version vector for the
                 file, if known.
+            manifest_fingerprint: Fingerprint of the pushed file's
+                complete manifest, or ``None`` for legacy senders
+                (ADR-0032).
+            push_id: This push attempt's identifier, or ``None`` for
+                legacy senders (ADR-0032).
 
         Raises:
             NoSessionError: If the peer has no confirmed session; the caller
@@ -184,6 +191,12 @@ class TcpTransferTransport(TransferTransport):
             "total_chunks": total_chunks,
             "version_counters": version_vector.counters if version_vector is not None else None,
         }
+        # ADR-0032: optional resume keys, sent only when present so a
+        # legacy sender's frames are byte-for-byte what they always were.
+        if manifest_fingerprint is not None:
+            payload["manifest_fingerprint"] = manifest_fingerprint
+        if push_id is not None:
+            payload["push_id"] = push_id
         # The session is looked up by the *peer's* device ID, never our own:
         # the store is keyed by the other side of each conversation.
         session = self._sessions.get_send_session(peer.device_id)
@@ -250,6 +263,8 @@ class TcpTransferTransport(TransferTransport):
                 logger.warning("undecryptable_push_dropped", error=str(e))
                 continue
             version_counters = packet.payload.get("version_counters")
+            fingerprint = packet.payload.get("manifest_fingerprint")
+            push_id = packet.payload.get("push_id")
             yield IncomingPush(
                 relative_path=str(packet.payload["relative_path"]),
                 total_chunks=int(packet.payload["total_chunks"]),
@@ -257,6 +272,8 @@ class TcpTransferTransport(TransferTransport):
                 version_vector=(
                     VersionVector(dict(version_counters)) if version_counters is not None else None
                 ),
+                manifest_fingerprint=str(fingerprint) if fingerprint is not None else None,
+                push_id=str(push_id) if push_id is not None else None,
             )
             logger.debug("push_received", peer=session.peer_id)
 

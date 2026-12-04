@@ -22,6 +22,7 @@ for, so it is not the bottleneck.
 | Encryption speed | `benchmarks/networking_benchmarks.py` |
 | Networking overhead | `benchmarks/networking_benchmarks.py` |
 | Compression savings & CPU cost | `benchmarks/bench_compression.py` |
+| Retry retransmission after a dropped transfer | `benchmarks/bench_resume.py` |
 
 ## Measured results
 
@@ -67,6 +68,31 @@ At these rates compression does not become the bottleneck before the
 network does on anything slower than gigabit LAN carrying compressible
 data; level 1 over higher levels is that tradeoff made explicit — see
 `core/protocol.py` and the ADR for why.
+
+### Resumable transfers (ADR-0032)
+
+The **retransmission table is deterministic** — the cut points, the
+file and the protocol logic decide it, not the machine. A 48 MiB file
+(twelve 4 MiB chunks) is pushed, the transport is cut mid-file at each
+fraction, and the retry's wire cost is measured through the real
+end-to-end path:
+
+| Connection cut after | Retry, no resume (1.8 behaviour) | Retry, resumable | Of the file | Saved |
+|---|---|---|---|---|
+| 25% | 48 MiB (100%) | 36 MiB | 75% | 25.0% |
+| 50% | 48 MiB (100%) | 24 MiB | 50% | 50.0% |
+| 75% | 48 MiB (100%) | 12 MiB | 25% | 75.0% |
+
+The no-resume column is flat by construction: without parked progress
+every retry starts from zero. The resume column re-sends exactly the
+missing fraction — the feature's whole point on a flaky link.
+
+The one cost resume adds to the hot path is persisting the parked
+record on every accepted chunk (an atomic tmp-write + rename of a small
+JSON file). Measured on the development machine (median of 10 runs; re-run
+`python -m benchmarks.bench_resume` for your numbers): ~0.3 ms per
+record at a twelve-chunk file's record size — noise next to a 4 MiB
+chunk write, and it only runs while a transfer is actually in progress.
 
 ### Memory
 

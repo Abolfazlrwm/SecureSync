@@ -8,7 +8,9 @@ what's measured, how, and why.
 the chunk engine; `bench_handshake.py` and `networking_benchmarks.py`
 cover the handshake and transfer paths; `bench_compression.py` measures
 ADR-0029's wire savings (deterministic, machine-independent) and its CPU
-cost. A few committed result files (`results_*.txt`) are kept for
+cost; `bench_resume.py` measures what a retry after a mid-file
+connection drop actually re-sends, with and without ADR-0032's resume
+(deterministic), plus the per-chunk cost of parking progress. A few committed result files (`results_*.txt`) are kept for
 reference; they are snapshots from one machine and should not be read as
 guarantees.
 

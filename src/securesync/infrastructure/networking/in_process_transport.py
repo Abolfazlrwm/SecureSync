@@ -114,6 +114,8 @@ class InProcessTransferTransport(TransferTransport):
         relative_path: str,
         total_chunks: int,
         version_vector: VersionVector | None = None,
+        manifest_fingerprint: str | None = None,
+        push_id: str | None = None,
     ) -> None:
         """Encrypt and deliver a chunk to a peer's inbox.
 
@@ -122,9 +124,14 @@ class InProcessTransferTransport(TransferTransport):
             chunk: The chunk to send.
             relative_path: The file this chunk belongs to, relative to
                 the sync root.
-            total_chunks: How many chunks make up the complete file.
+            total_chunks: How many chunks this push attempt declares.
             version_vector: This device's version vector for the
                 file, if known.
+            manifest_fingerprint: Fingerprint of the pushed file's
+                complete manifest, or ``None`` for legacy senders
+                (ADR-0032).
+            push_id: This push attempt's identifier, or ``None`` for
+                legacy senders (ADR-0032).
         """
         payload = {
             "chunk_id": chunk.metadata.chunk_id,
@@ -142,6 +149,12 @@ class InProcessTransferTransport(TransferTransport):
             "total_chunks": total_chunks,
             "version_counters": version_vector.counters if version_vector is not None else None,
         }
+        # ADR-0032: optional resume keys. Only sent when present, so a
+        # legacy sender's payload is byte-for-byte what it always was.
+        if manifest_fingerprint is not None:
+            payload["manifest_fingerprint"] = manifest_fingerprint
+        if push_id is not None:
+            payload["push_id"] = push_id
         header = make_header(PacketType.CHUNK_DATA, message_id=self._next_message_id())
         framed = Packet(header=header, payload=payload).encode()
 
@@ -203,6 +216,8 @@ class InProcessTransferTransport(TransferTransport):
             )
             packet = Packet.decode(framed)
             version_counters = packet.payload.get("version_counters")
+            fingerprint = packet.payload.get("manifest_fingerprint")
+            push_id = packet.payload.get("push_id")
             yield IncomingPush(
                 relative_path=str(packet.payload["relative_path"]),
                 total_chunks=int(packet.payload["total_chunks"]),
@@ -210,6 +225,8 @@ class InProcessTransferTransport(TransferTransport):
                 version_vector=(
                     VersionVector(dict(version_counters)) if version_counters is not None else None
                 ),
+                manifest_fingerprint=str(fingerprint) if fingerprint is not None else None,
+                push_id=str(push_id) if push_id is not None else None,
             )
 
     @staticmethod

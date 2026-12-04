@@ -52,6 +52,8 @@ class UploadChunksUseCase:
         relative_path: str,
         total_chunks: int,
         version_vector: VersionVector | None = None,
+        manifest_fingerprint: str | None = None,
+        push_id: str | None = None,
     ) -> None:
         """Upload chunks to a peer.
 
@@ -63,12 +65,22 @@ class UploadChunksUseCase:
                 to the sync root — the receiving side needs this to
                 know where to reconstruct the file (see
                 `IncomingPush` and ADR-0026).
-            total_chunks: How many chunks make up the complete file.
+            total_chunks: How many chunks this attempt declares — for
+                a resumable sender (ADR-0032) the count actually being
+                sent after filtering against the peer's parked
+                partial, not the file's full chunk count.
             version_vector: This device's version vector for the
                 file, if known, so the receiving side's
                 `ReceivePushedFilesUseCase` can merge it instead of
                 inventing one from scratch. `None` for legacy/no-version
                 callers, matching ADR-0024's existing fallback pattern.
+            manifest_fingerprint: Fingerprint of the file's complete
+                manifest, or ``None`` for legacy senders. Sent with
+                every chunk so a receiver holding a parked partial of
+                the same layout can resume it (ADR-0032).
+            push_id: This attempt's identifier, or ``None`` for legacy
+                senders. The receiver counts arrivals per attempt to
+                decide when the declared set is complete (ADR-0032).
         """
         logger.info("upload_started", peer_id=peer.device_id)
 
@@ -80,6 +92,8 @@ class UploadChunksUseCase:
                 relative_path=relative_path,
                 total_chunks=total_chunks,
                 version_vector=version_vector,
+                manifest_fingerprint=manifest_fingerprint,
+                push_id=push_id,
             )
             count += 1
 

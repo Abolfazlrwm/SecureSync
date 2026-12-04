@@ -207,3 +207,79 @@ class TestChunkCollection:
         collection = ChunkCollection(source_path=Path("f"), chunk_size=4, total_size=0, chunks=())
         with pytest.raises(AttributeError):
             collection.total_size = 1  # type: ignore[misc]
+
+
+class TestCollectionFingerprint:
+    """The layout fingerprint a resumable push declares (ADR-0032)."""
+
+    def _collection(
+        self,
+        *,
+        digests: tuple[str, ...] = ("a" * 64, "b" * 64),
+        offsets: tuple[int, ...] = (0, 4096),
+        sizes: tuple[int, ...] = (4096, 4096),
+        total_size: int = 8192,
+        source_path: str = "f.bin",
+        chunk_ids: tuple[str, ...] = ("c0", "c1"),
+    ) -> ChunkCollection:
+        chunks = tuple(
+            ChunkMetadata(
+                chunk_id=chunk_ids[i],
+                index=i,
+                size=sizes[i],
+                offset=offsets[i],
+                chunk_hash=ChunkHash(algorithm=ChunkAlgorithm.SHA256, digest=digests[i]),
+            )
+            for i in range(len(digests))
+        )
+        return ChunkCollection(
+            source_path=Path(source_path),
+            chunk_size=4096,
+            total_size=total_size,
+            chunks=chunks,
+        )
+
+    def test_is_deterministic(self) -> None:
+        """Two peers manifesting identical content produce one fingerprint."""
+        from securesync.domain.chunk import collection_fingerprint
+
+        first = collection_fingerprint(self._collection())
+        second = collection_fingerprint(self._collection())
+        assert first == second
+
+    def test_is_independent_of_source_path_and_chunk_ids(self) -> None:
+        """chunk_id and source_path are machine-local; the fingerprint is not."""
+        from securesync.domain.chunk import collection_fingerprint
+
+        assert collection_fingerprint(self._collection()) == collection_fingerprint(
+            self._collection(source_path="elsewhere.bin", chunk_ids=("x", "y"))
+        )
+
+    def test_changes_when_a_chunk_digest_changes(self) -> None:
+        from securesync.domain.chunk import collection_fingerprint
+
+        baseline = collection_fingerprint(self._collection())
+        changed = collection_fingerprint(self._collection(digests=("a" * 64, "c" * 64)))
+        assert baseline != changed
+
+    def test_changes_when_layout_shifts(self) -> None:
+        """Same digests at different offsets are a different layout."""
+        from securesync.domain.chunk import collection_fingerprint
+
+        baseline = collection_fingerprint(self._collection())
+        shifted = collection_fingerprint(self._collection(offsets=(0, 8192)))
+        assert baseline != shifted
+
+    def test_changes_when_total_size_changes(self) -> None:
+        from securesync.domain.chunk import collection_fingerprint
+
+        baseline = collection_fingerprint(self._collection())
+        grown = collection_fingerprint(self._collection(sizes=(4096, 8192), total_size=12_288))
+        assert baseline != grown
+
+    def test_is_a_hex_sha256_digest(self) -> None:
+        from securesync.domain.chunk import collection_fingerprint
+
+        fingerprint = collection_fingerprint(self._collection())
+        assert len(fingerprint) == 64
+        int(fingerprint, 16)  # raises if not hex

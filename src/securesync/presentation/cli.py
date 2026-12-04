@@ -440,6 +440,27 @@ def status(
     else:
         typer.echo(f"  sync dir: {sync_dir} (not created yet)")
 
+    # Parked partial transfers (ADR-0032): pushes that were interrupted
+    # and will resume from what this device already holds.
+    from securesync.infrastructure.chunking.partial_transfer_registry import (
+        PartialTransferRegistry,
+    )
+
+    registry = PartialTransferRegistry(db_path.parent / "partial_transfers.json")
+    parked = registry.snapshot()
+    if parked:
+        typer.echo("\nResumable transfers (ADR-0032)")
+        typer.echo(f"  parked: {len(parked)}")
+        for relative_path, record in list(parked.items())[:20]:
+            typer.echo(
+                f"  {relative_path}  chunks={len(record.indices)}  "
+                f"held={_human_size(record.partial_size)}  fingerprint={record.fingerprint[:8]}…"
+            )
+        if len(parked) > 20:
+            typer.echo(f"  ... and {len(parked) - 20} more")
+    else:
+        typer.echo("\nResumable transfers: none parked")
+
     # Network configuration that shaped the last transfer decisions.
     typer.echo("\nNetwork (from config)")
     typer.echo(

@@ -29,6 +29,7 @@ rather than crashing. See
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -41,7 +42,7 @@ from securesync.application.use_cases.calculate_chunk_hashes import CalculateChu
 from securesync.application.use_cases.chunk_file import ChunkFileUseCase
 from securesync.application.use_cases.conflict_resolution import LastWriterWinsStrategy
 from securesync.application.use_cases.transfer_chunks import UploadChunksUseCase
-from securesync.domain.chunk import Chunk, ChunkCollection
+from securesync.domain.chunk import Chunk, ChunkCollection, collection_fingerprint
 from securesync.domain.chunk_exceptions import ChunkSourceNotFoundError
 from securesync.domain.chunking import ChunkingStrategy, ChunkRepository
 from securesync.domain.conflict import MergeStrategy, VersionVector
@@ -171,33 +172,72 @@ class SyncFileUseCase:
         current = await self._calculate_hashes_use_case.build_manifest(
             source_path, strategy, chunk_size=chunk_size
         )
-        peer_manifest = await self._normalized_peer_manifest(peer, relative_path, source_path)
+        peer_mv = await self._manifest_exchange.request_manifest(peer, relative_path)
+        # ADR-0032: fingerprint the complete layout being pushed and
+        # find out what the peer already holds of exactly this layout —
+        # a parked partial from an interrupted earlier attempt. Chunks
+        # whose indices are parked are not re-sent; the wire carries
+        # only what is actually missing.
+        fingerprint = collection_fingerprint(current)
+        resume_indices = self._resume_indices(peer_mv, fingerprint)
+        if resume_indices:
+            logger.info(
+                "push_resuming_partial",
+                peer_id=peer.device_id,
+                relative_path=relative_path,
+                chunks_already_held=len(resume_indices),
+            )
+        peer_collection = (
+            replace(peer_mv.collection, source_path=source_path) if peer_mv is not None else None
+        )
         local_version = (
             await self._local_version_provider(relative_path)
             if self._local_version_provider is not None
             else None
         )
 
-        upload_plan = self._calculator.compute(baseline=peer_manifest, current=current)
-        if upload_plan.transfer_count > 0:
+        upload_plan = self._calculator.compute(baseline=peer_collection, current=current)
+        planned = upload_plan.chunks_to_transfer
+        transferable = [m for m in planned if m.index not in resume_indices]
+        skip_indices = resume_indices
+        if resume_indices and not transferable and planned:
+            # The inventory claims to cover everything the plan needs.
+            # With consistent state this cannot happen (an assembly
+            # that received its last chunk finalizes and parks
+            # nothing), so treat it as stale or hostile and fall back
+            # to the unfiltered plan rather than sending nothing — a
+            # parked assembly that never receives another chunk would
+            # otherwise sit forever.
+            logger.warning(
+                "push_resume_inventory_covers_all",
+                peer_id=peer.device_id,
+                relative_path=relative_path,
+                action="sending_unfiltered",
+            )
+            transferable = list(planned)
+            # The fallback ignores the inventory entirely — filtering
+            # by it again here would silently send zero chunks.
+            skip_indices = frozenset()
+        if transferable:
             needed_hashes = {
-                metadata.chunk_hash.digest
-                for metadata in upload_plan.chunks_to_transfer
-                if metadata.chunk_hash is not None
+                metadata.chunk_hash.digest for metadata in transferable if metadata.chunk_hash
             }
             await self._upload_use_case.execute(
                 peer,
-                self._filter_chunks_to_upload(source_path, strategy, needed_hashes),
+                self._filter_chunks_to_upload(
+                    source_path, strategy, needed_hashes, skip_indices=skip_indices
+                ),
                 relative_path=relative_path,
                 # The count of chunks actually being sent *in this
-                # push* (only what upload_plan says the peer is
-                # missing), not the file's full chunk count — an
-                # incremental update only retransmits the changed
-                # chunks, and the receiving side's existing file
-                # already has correct bytes everywhere else (see
-                # ReceivePushedFilesUseCase / ADR-0026).
+                # attempt* — the plan minus what the peer's parked
+                # partial already covers. An incremental update or a
+                # resumed transfer only retransmits what is missing;
+                # the receiving side finalizes on this declared count
+                # (see ReceivePushedFilesUseCase / ADR-0026/0032).
                 total_chunks=len(needed_hashes),
                 version_vector=local_version,
+                manifest_fingerprint=fingerprint,
+                push_id=uuid.uuid4().hex,
             )
         await asyncio.to_thread(self._chunk_repository.save, current)
 
@@ -205,9 +245,9 @@ class SyncFileUseCase:
             "file_pushed",
             peer_id=peer.device_id,
             relative_path=relative_path,
-            transferred_count=upload_plan.transfer_count,
+            transferred_count=len(transferable),
         )
-        return SyncFileResult(transferred_count=upload_plan.transfer_count)
+        return SyncFileResult(transferred_count=len(transferable))
 
     async def pull(
         self,
@@ -434,14 +474,46 @@ class SyncFileUseCase:
             return None
         return replace(peer_mv.collection, source_path=source_path)
 
+    @staticmethod
+    def _resume_indices(
+        peer_manifest: ManifestWithVersion | None, fingerprint: str
+    ) -> frozenset[int]:
+        """Indices of a matching parked partial the peer already holds (ADR-0032).
+
+        The inventory counts only when its fingerprint equals the one
+        this push is about to declare — bytes parked under a different
+        layout of the file are somebody else's progress, not ours.
+        """
+        if peer_manifest is None or peer_manifest.partial is None:
+            return frozenset()
+        if peer_manifest.partial.fingerprint != fingerprint:
+            return frozenset()
+        return peer_manifest.partial.indices
+
     async def _filter_chunks_to_upload(
-        self, source_path: Path, strategy: ChunkingStrategy, needed_hashes: set[str]
+        self,
+        source_path: Path,
+        strategy: ChunkingStrategy,
+        needed_hashes: set[str],
+        *,
+        skip_indices: frozenset[int] = frozenset(),
     ) -> AsyncIterator[Chunk]:
-        """Stream the local file's chunks, yielding only the ones the peer needs."""
+        """Stream the local file's chunks, yielding only the ones the peer needs.
+
+        A chunk is skipped when its content is not needed (the peer's
+        baseline already covers the hash) or when its *index* sits in
+        the peer's parked partial (ADR-0032) — both mean the receiver
+        has those bytes; the second guard exists because identical
+        content can occupy several indices, and only the parked ones
+        are already delivered.
+        """
         async for chunk in self._chunk_file_use_case.execute(source_path, strategy):
             chunk_hash = chunk.metadata.chunk_hash
-            if chunk_hash is not None and chunk_hash.digest in needed_hashes:
-                yield chunk
+            if chunk_hash is None or chunk_hash.digest not in needed_hashes:
+                continue
+            if chunk.metadata.index in skip_indices:
+                continue
+            yield chunk
 
 
 class LocalVersionProvider(Protocol):

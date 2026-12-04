@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import json
 import math
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,8 +22,19 @@ import pytest
 import yaml
 
 from securesync.application.orchestration import SyncOrchestrator
+from securesync.application.use_cases.calculate_chunk_hashes import CalculateChunkHashesUseCase
+from securesync.application.use_cases.chunk_file import ChunkFileUseCase
+from securesync.domain.chunk import collection_fingerprint
+from securesync.domain.transfer import ParkedPartial
 from securesync.explicit_sync import ExplicitSyncError, sync_paths
 from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
+from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
+from securesync.infrastructure.chunking.partial_transfer_registry import PartialTransferRegistry
+from securesync.infrastructure.chunking.sha256_hash_provider import SHA256HashProvider
+from securesync.infrastructure.chunking.streaming_chunk_reader import (
+    FixedSizeChunkingStrategy,
+    StreamingChunkReader,
+)
 from securesync.infrastructure.metadata.sqlite_metadata_repository import SqliteMetadataRepository
 from securesync.main import bootstrap
 
@@ -270,3 +282,80 @@ class TestExplicitSync:
         # Nothing listens on this port.
         with pytest.raises(ExplicitSyncError, match="could not reach"):
             await sync_paths(str(config_a), ["report.md"], "127.0.0.1", 59999, direction="push")
+
+    async def test_interrupted_push_resumes_and_sends_only_the_missing_chunk(
+        self, tmp_path: Path
+    ) -> None:
+        """The full resumable-transfer chain over real TCP (ADR-0032).
+
+        Device-b is seeded with the parked progress of a push that
+        "died" after its first chunk: a real partial file holding
+        chunk 0's bytes and a real registry record binding it to the
+        layout fingerprint device-a will declare. When device-a then
+        runs the ordinary `securesync sync --peer push`, the manifest
+        exchange hands back the parked inventory, the sender
+        re-transmits only chunks 1..11, and the receiver finalizes
+        from the union of the parked bytes and the retry.
+        """
+        config_a, sync_a = _write_config(tmp_path, device_id="device-a", base_port=19800)
+        config_b, sync_b = _write_config(tmp_path, device_id="device-b", base_port=19810)
+        storage_b = tmp_path / "device-b" / "storage"
+
+        with (
+            patch("securesync.infrastructure.networking.mdns_discovery.Zeroconf"),
+            patch("securesync.infrastructure.networking.mdns_discovery.ServiceBrowser"),
+        ):
+            # The interrupted attempt's leftovers, exactly as the
+            # receiver would have parked them: one chunk received and
+            # verified, bookkeeping persisted, no committed file.
+            (sync_a / "report.md").write_bytes(_REPORT_BODY)
+            strategy = FixedSizeChunkingStrategy(chunk_size=_CHUNK_SIZE)
+            reader, hasher = StreamingChunkReader(), SHA256HashProvider()
+            collection = await CalculateChunkHashesUseCase(reader, hasher).build_manifest(
+                sync_a / "report.md", strategy, chunk_size=_CHUNK_SIZE
+            )
+            fingerprint = collection_fingerprint(collection)
+            destination_b = sync_b / "report.md"
+            reconstructor = LocalFileReconstructor()
+            partial = reconstructor.begin_partial(destination_b)
+            chunking = ChunkFileUseCase(reader, hasher)
+            first_chunk = (c async for c in chunking.execute(sync_a / "report.md", strategy))
+            first_chunk = await first_chunk.__anext__()
+            reconstructor.write_chunk_at_offset(partial, first_chunk)
+            registry = PartialTransferRegistry(storage_b / "partial_transfers.json")
+            registry.record(
+                ParkedPartial(
+                    relative_path="report.md",
+                    fingerprint=fingerprint,
+                    partial_path=str(partial),
+                    partial_size=partial.stat().st_size,
+                    indices=(0,),
+                    version_counters=None,
+                    dest_mtime_ns=None,
+                    dest_size=None,
+                    updated_at=time.time(),
+                )
+            )
+
+            device_b = await _start_device(config_b, sync_b)
+            try:
+                outcomes = await sync_paths(
+                    str(config_a), ["report.md"], "127.0.0.1", 19810, direction="push"
+                )
+
+                assert outcomes[0].error is None
+                # Chunk 0 was already parked on device-b: the retry
+                # carries the other eleven, not the whole file.
+                assert outcomes[0].transferred_count == _EXPECTED_CHUNKS - 1
+
+                await _wait_for_file(sync_b / "report.md", _REPORT_BODY)
+                await _wait_for_baseline(storage_b, sync_b / "report.md")
+
+                # Finalization cleared the parked record: the file is
+                # committed, there is nothing left to resume.
+                assert (
+                    PartialTransferRegistry(storage_b / "partial_transfers.json").snapshot() == {}
+                )
+                assert list(sync_b.rglob("*.part")) == []
+            finally:
+                await device_b.stop()

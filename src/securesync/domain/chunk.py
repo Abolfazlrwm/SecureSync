@@ -10,6 +10,7 @@ computed.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum, unique
@@ -244,3 +245,38 @@ class ChunkCollection:
     def chunk_count(self) -> int:
         """The number of chunks in this collection."""
         return len(self.chunks)
+
+
+def collection_fingerprint(collection: ChunkCollection) -> str:
+    """Compute a deterministic fingerprint of a manifest's chunk layout.
+
+    The fingerprint identifies one *layout*: the file's total size and,
+    per chunk in index order, its offset, size and content digest. Two
+    peers that computed manifests for byte-identical files with the
+    same chunking parameters produce the same fingerprint — which is
+    exactly the comparison a resumable transfer needs (ADR-0032): a
+    receiver can tell "this push continues the partial I am holding"
+    from "the file changed on the sender; start fresh" without ever
+    seeing the sender's full manifest.
+
+    Deliberately excluded from the digest: ``source_path`` and
+    ``chunk_id`` (both are local to one machine — a peer's copy of the
+    same bytes derives different values), ``created_at`` (timing, not
+    content), and ``chunk_size`` on its own (implied by the offsets
+    and sizes that are included).
+
+    Args:
+        collection: The manifest to fingerprint. Chunks in a
+            `ChunkCollection` are already validated to be contiguous
+            from index 0, so iteration order is the index order.
+
+    Returns:
+        A lowercase hex SHA-256 digest string.
+    """
+    hasher = hashlib.sha256()
+    hasher.update(f"securesync-manifest-v1:{collection.total_size}:".encode())
+    for chunk in collection.chunks:
+        chunk_hash = chunk.chunk_hash
+        digest = chunk_hash.digest if chunk_hash is not None else "-"
+        hasher.update(f"{chunk.index}:{chunk.offset}:{chunk.size}:{digest};".encode())
+    return hasher.hexdigest()

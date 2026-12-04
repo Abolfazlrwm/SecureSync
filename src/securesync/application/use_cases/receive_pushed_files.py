@@ -50,8 +50,9 @@ from securesync.application.received_file_registry import RecentlyReceivedFiles
 from securesync.domain.chunk import ChunkCollection
 from securesync.domain.chunking import ChunkHasher, ChunkRepository
 from securesync.domain.conflict import VersionVector
+from securesync.domain.manifest_exchange import AnnouncedLayout, AnnouncedLayoutStore
 from securesync.domain.metadata import FileMetadata, MetadataRepository
-from securesync.domain.reconstruction import FileReconstructor
+from securesync.domain.reconstruction import ByteMove, FileReconstructor
 from securesync.domain.transfer import IncomingPush, ParkedPartial, TransferTransport
 from securesync.shared.exceptions import ChunkEngineError, SecureSyncError
 from securesync.shared.safe_path import UnsafePathError, resolve_within
@@ -138,6 +139,13 @@ class _PendingFile:
             finalize-time guard's baseline.
         dest_size: The destination's size when the partial was seeded;
             only meaningful alongside ``dest_mtime_ns``.
+        layout: The announced layout this assembly is being placed
+            against (ADR-0034), or ``None`` for the legacy
+            seed-and-overwrite assembly. Looked up when the first
+            chunk of a fingerprinted push arrives; a layout-mode
+            assembly finalizes by re-placing every declared chunk and
+            verifying the whole image, not by trusting the seed's
+            offsets.
     """
 
     partial: Path
@@ -149,6 +157,7 @@ class _PendingFile:
     attempt_arrivals: int = 0
     dest_mtime_ns: int | None = None
     dest_size: int | None = None
+    layout: AnnouncedLayout | None = None
 
 
 class ReceivePushedFilesUseCase:
@@ -175,6 +184,7 @@ class ReceivePushedFilesUseCase:
         manifest_builder: ManifestBuilder | None = None,
         received_files: RecentlyReceivedFiles | None = None,
         partial_registry: PartialTransferRegistry | None = None,
+        announced_layouts: AnnouncedLayoutStore | None = None,
     ) -> None:
         """Initialize the use case.
 
@@ -220,6 +230,17 @@ class ReceivePushedFilesUseCase:
                 parked progress to the file's sender so it re-sends
                 only the missing chunks. ``None`` restores the exact
                 pre-0032 behaviour for every push.
+            announced_layouts: Optional store of the chunk layouts
+                peers announce before pushing (ADR-0034). When set, a
+                fingerprinted push whose fingerprint matches an
+                announced layout is assembled against that layout:
+                omitted chunks' bytes are re-placed from the seeded
+                copy at the positions the sender declared, and the
+                assembled image is verified hash-for-hash before it
+                may commit. ``None`` — or a lookup miss — falls back
+                to the pre-0034 assembly, which is correct only for
+                pushes that omitted chunks whose bytes sit at
+                unchanged offsets.
         """
         self._transport = transport
         self._sync_root = sync_root
@@ -232,6 +253,7 @@ class ReceivePushedFilesUseCase:
         self._manifest_builder = manifest_builder
         self._received_files = received_files
         self._registry = partial_registry
+        self._announced_layouts = announced_layouts
         self._pending: dict[str, _PendingFile] = {}
 
     async def run_forever(self) -> None:
@@ -323,7 +345,29 @@ class ReceivePushedFilesUseCase:
             # suppression must already be in place by then.
             if self._received_files is not None:
                 self._received_files.record(incoming.relative_path)
-            pending = self._begin_assembly(incoming, destination, resumable)
+            # ADR-0034: bind the assembly to the layout the sender
+            # announced for this fingerprint, if it announced one —
+            # BEFORE the scratch exists, because a layout-mode assembly
+            # writes arriving chunks into an *unseeded* scratch and
+            # places held content straight from the read-only
+            # destination at finalize time. A miss here means the
+            # announcement expired or was never made, and the push
+            # falls back to the legacy seed-and-overwrite assembly —
+            # correct only when the sender's omitted chunks sit at
+            # unchanged offsets, which the sender's own ack-gated
+            # filtering is responsible for.
+            layout: AnnouncedLayout | None = None
+            if resumable and self._announced_layouts is not None:
+                layout = self._announced_layouts.lookup(
+                    incoming.relative_path, incoming.manifest_fingerprint or ""
+                )
+                if layout is not None:
+                    logger.debug(
+                        "push_layout_bound",
+                        relative_path=incoming.relative_path,
+                        entries=layout.collection.chunk_count,
+                    )
+            pending = self._begin_assembly(incoming, destination, resumable, layout=layout)
             self._pending[incoming.relative_path] = pending
 
         pending.last_activity = time.monotonic()
@@ -399,9 +443,21 @@ class ReceivePushedFilesUseCase:
         return pending.fingerprint is None
 
     def _begin_assembly(
-        self, incoming: IncomingPush, destination: Path, resumable: bool
+        self,
+        incoming: IncomingPush,
+        destination: Path,
+        resumable: bool,
+        *,
+        layout: AnnouncedLayout | None = None,
     ) -> _PendingFile:
-        """Start a new partial assembly, resumable or legacy."""
+        """Start a new partial assembly, resumable or legacy.
+
+        A layout-mode assembly (``layout`` set) leaves the scratch
+        unseeded: held content is placed from the destination itself at
+        finalize time, so seeding it would only produce bytes that the
+        arriving chunks then overwrite — destroying the baseline
+        regions the placement pass reads.
+        """
         if not resumable:
             return _PendingFile(partial=self._file_reconstructor.begin_partial(destination))
         # Capture the destination's stat fingerprint before the seed
@@ -410,10 +466,11 @@ class ReceivePushedFilesUseCase:
         # destination while the transfer was in flight (ADR-0032).
         dest_stat = _stat_fingerprint(destination)
         pending = _PendingFile(
-            partial=self._file_reconstructor.begin_partial(destination),
+            partial=self._file_reconstructor.begin_partial(destination, seed=layout is None),
             fingerprint=incoming.manifest_fingerprint,
             dest_mtime_ns=dest_stat[0] if dest_stat else None,
             dest_size=dest_stat[1] if dest_stat else None,
+            layout=layout,
         )
         self._persist_partial(incoming.relative_path, pending)
         return pending
@@ -527,10 +584,25 @@ class ReceivePushedFilesUseCase:
             )
             return
 
-        self._file_reconstructor.commit_partial(destination, pending.partial)
+        if pending.layout is not None:
+            # ADR-0034: the sender's layout says where every chunk
+            # belongs. Re-place the omitted chunks' bytes from the
+            # seeded copy, assemble the declared image, and verify it
+            # hash-for-hash. Only a fully verified image may commit —
+            # the legacy path's trust in the seed's offsets is exactly
+            # what a layout-mode assembly must not rely on.
+            image = self._assemble_layout_image(relative_path, destination, pending)
+            if image is None:
+                return  # refused and discarded inside; destination untouched
+            self._file_reconstructor.commit_partial(destination, image)
+            self._file_reconstructor.abort_partial(pending.partial)
+        else:
+            self._file_reconstructor.commit_partial(destination, pending.partial)
         self._pending.pop(relative_path, None)
         if self._registry is not None and pending.fingerprint is not None:
             self._registry.clear(relative_path)
+        if self._announced_layouts is not None and pending.fingerprint is not None:
+            self._announced_layouts.clear(relative_path, pending.fingerprint)
 
         version = pending.version_vector
         if version is None:
@@ -577,6 +649,159 @@ class ReceivePushedFilesUseCase:
 
         logger.info("push_received_and_reconstructed", relative_path=relative_path)
 
+    def _assemble_layout_image(
+        self, relative_path: str, destination: Path, pending: _PendingFile
+    ) -> Path | None:
+        """Build and verify the sender's declared image from the scratch partial.
+
+        Returns the verified image's path, or ``None`` after refusing:
+        every refusal path discards the assembly (the partial's bytes
+        cannot be trusted for a later attempt under this layout) and
+        leaves the destination untouched — a layout-mode commit that
+        cannot prove itself correct must never fall back to trusting
+        the seed.
+
+        Raises:
+            Nothing: every failure is logged and answered with
+            ``None``; the push loop treats rejections as
+            non-fatal by design.
+        """
+        layout = pending.layout
+        if layout is None:  # pragma: no cover - callers guarantee a layout
+            return None
+        collection = layout.collection
+        baseline = self._baseline_offsets(relative_path)
+        # Two evidence sources: arriving chunks live in the unseeded
+        # scratch at the sender's offsets; held content lives in the
+        # read-only destination at its baseline offsets. Reading the
+        # held content from the destination itself — never from an
+        # overwritten scratch — is what keeps the placement inputs
+        # pristine; any mutation of the destination mid-assembly is
+        # caught by the finalize-time guard and the hash verification.
+        sources = [pending.partial, destination]
+        moves: list[ByteMove] = []
+        for entry in collection.chunks:
+            if entry.index in pending.received_indices:
+                # Arrived and hash-verified on the wire, written at the
+                # declared offset in the scratch.
+                moves.append(
+                    ByteMove(
+                        source_index=0,
+                        source_offset=entry.offset,
+                        destination_offset=entry.offset,
+                        size=entry.size,
+                    )
+                )
+                continue
+            digest = entry.chunk_hash.digest if entry.chunk_hash is not None else None
+            source_offset = baseline.get(digest) if digest is not None else None
+            if source_offset is None:
+                # The sender omitted this chunk believing we hold its
+                # bytes; we do not — baseline drift, an expired
+                # announcement racing a baseline rebuild, or a hostile
+                # sender. Committing without those bytes would be a
+                # hole or stale content; refuse instead.
+                logger.warning(
+                    "push_refused_layout_entry_unplaceable",
+                    relative_path=relative_path,
+                    index=entry.index,
+                    digest=digest,
+                )
+                self._discard_partial(relative_path, pending)
+                return None
+            moves.append(
+                ByteMove(
+                    source_index=1,
+                    source_offset=source_offset,
+                    destination_offset=entry.offset,
+                    size=entry.size,
+                )
+            )
+        try:
+            image = self._file_reconstructor.assemble_image(
+                sources, moves, total_size=collection.total_size
+            )
+        except ChunkEngineError as exc:
+            logger.warning(
+                "push_refused_layout_assembly_failed",
+                relative_path=relative_path,
+                error=str(exc),
+            )
+            self._discard_partial(relative_path, pending)
+            return None
+        if not self._verify_layout_image(image, collection, pending):
+            self._file_reconstructor.abort_partial(image)
+            self._discard_partial(relative_path, pending)
+            return None
+        return image
+
+    def _verify_layout_image(
+        self, image: Path, collection: ChunkCollection, pending: _PendingFile
+    ) -> bool:
+        """Hash every declared range of the assembled image against the layout.
+
+        This is the step that makes the whole mechanism fail-closed:
+        placement logic, seed staleness, a concurrent edit that slipped
+        past the mtime guard, or a hostile sender whose layout doesn't
+        describe its own bytes all end here. ``True`` means the image
+        provably matches every digest the sender declared.
+        """
+        for entry in collection.chunks:
+            declared = entry.chunk_hash
+            if declared is None:  # pragma: no cover - announcements are validated
+                return False
+            try:
+                with image.open("rb") as file:
+                    file.seek(entry.offset)
+                    data = file.read(entry.size)
+            except OSError as exc:
+                logger.warning(
+                    "push_refused_layout_unreadable",
+                    relative_path=pending.partial.name,
+                    error=str(exc),
+                )
+                return False
+            actual = self._hasher.hash(data)
+            if len(data) != entry.size or actual.digest != declared.digest:
+                logger.warning(
+                    "push_refused_layout_verification_failed",
+                    relative_path=pending.partial.name,
+                    index=entry.index,
+                    expected_digest=declared.digest,
+                    actual_digest=actual.digest,
+                    bytes_read=len(data),
+                )
+                return False
+        return True
+
+    def _baseline_offsets(self, relative_path: str) -> dict[str, int]:
+        """Map the device's recorded content digests for a file to their offsets.
+
+        The placement source: a chunk the sender omitted is copied from
+        the position this device's own baseline assigns its digest.
+        A missing or unloadable baseline maps nothing, which makes
+        every omitted chunk unplaceable — the safe answer.
+        """
+        if self._chunk_repository is None:
+            return {}
+        try:
+            baseline = self._chunk_repository.load(self._sync_root / relative_path)
+        except ChunkEngineError as exc:
+            logger.warning(
+                "push_layout_baseline_unreadable",
+                relative_path=relative_path,
+                error=str(exc),
+            )
+            return {}
+        if baseline is None:
+            return {}
+        offsets: dict[str, int] = {}
+        for chunk in baseline.chunks:
+            if chunk.chunk_hash is None:
+                continue
+            offsets.setdefault(chunk.chunk_hash.digest, chunk.offset)
+        return offsets
+
     @staticmethod
     def _beats_tombstone(incoming: VersionVector | None, tombstone: VersionVector) -> bool:
         """Whether arriving content is causally newer than a local tombstone.
@@ -595,6 +820,12 @@ class ReceivePushedFilesUseCase:
         while True:
             await asyncio.sleep(self._limits.sweep_interval_seconds)
             self._abort_expired_partials()
+            if self._announced_layouts is not None:
+                # ADR-0034: an announcement whose push never arrived
+                # (or arrived while the sweep was asleep) ages out on
+                # the same cadence, so abandoned layouts cannot
+                # accumulate.
+                self._announced_layouts.expire()
 
     def _abort_expired_partials(self) -> None:
         """Discard legacy assemblies that stalled within the timeout.
@@ -663,6 +894,8 @@ class ReceivePushedFilesUseCase:
         self._file_reconstructor.abort_partial(pending.partial)
         if self._registry is not None and pending.fingerprint is not None:
             self._registry.clear(relative_path)
+        if self._announced_layouts is not None and pending.fingerprint is not None:
+            self._announced_layouts.clear(relative_path, pending.fingerprint)
 
     def _persist_partial(self, relative_path: str, pending: _PendingFile) -> None:
         """Snapshot a resumable assembly into the registry, best-effort.
@@ -691,6 +924,7 @@ class ReceivePushedFilesUseCase:
                 dest_mtime_ns=pending.dest_mtime_ns,
                 dest_size=pending.dest_size,
                 updated_at=time.time(),
+                layout_assembled=pending.layout is not None,
             )
         )
 
@@ -742,6 +976,37 @@ class ReceivePushedFilesUseCase:
                     partial.unlink(missing_ok=True)
                 self._registry.clear(relative_path)
                 continue
+            # ADR-0034: a layout-mode partial is only meaningful with
+            # the layout it was announced under. If the announcement is
+            # still here, resume against it; if it expired (the daemon
+            # was down longer than the store's retention window), the
+            # partial's bytes sit at sender offsets nobody remembers —
+            # committing it legacy-style would place held content at
+            # stale offsets, so the record is discarded and the
+            # sender's next attempt starts fresh.
+            layout: AnnouncedLayout | None = None
+            if parked.layout_assembled:
+                if self._announced_layouts is None:
+                    logger.warning(
+                        "partial_transfer_restore_discarded",
+                        relative_path=relative_path,
+                        reason="layout-mode partial but no announcement store",
+                    )
+                    with contextlib.suppress(OSError):
+                        partial.unlink(missing_ok=True)
+                    self._registry.clear(relative_path)
+                    continue
+                layout = self._announced_layouts.lookup(relative_path, parked.fingerprint)
+                if layout is None:
+                    logger.warning(
+                        "partial_transfer_restore_discarded",
+                        relative_path=relative_path,
+                        reason="layout announcement expired",
+                    )
+                    with contextlib.suppress(OSError):
+                        partial.unlink(missing_ok=True)
+                    self._registry.clear(relative_path)
+                    continue
             self._pending[relative_path] = _PendingFile(
                 partial=partial,
                 received_indices=set(parked.indices),
@@ -755,6 +1020,7 @@ class ReceivePushedFilesUseCase:
                 fingerprint=parked.fingerprint,
                 dest_mtime_ns=parked.dest_mtime_ns,
                 dest_size=parked.dest_size,
+                layout=layout,
             )
             logger.info(
                 "partial_transfer_restored",

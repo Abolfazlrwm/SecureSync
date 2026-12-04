@@ -164,6 +164,10 @@ class PartialTransferRegistry:
                         int(entry["dest_size"]) if entry.get("dest_size") is not None else None
                     ),
                     updated_at=float(entry["updated_at"]),
+                    # ADR-0034: records written before the layout
+                    # announcement carry no flag and mean legacy
+                    # seed-and-overwrite assembly.
+                    layout_assembled=bool(entry.get("layout_assembled", False)),
                 )
         except (KeyError, TypeError, ValueError) as exc:
             logger.warning(
@@ -199,6 +203,7 @@ class PartialTransferRegistry:
                     "dest_mtime_ns": partial.dest_mtime_ns,
                     "dest_size": partial.dest_size,
                     "updated_at": partial.updated_at,
+                    "layout_assembled": partial.layout_assembled,
                 }
                 for relative_path, partial in self._partials.items()
             },

@@ -48,6 +48,7 @@ def _use_case(
         UploadChunksUseCase(transport),
         chunk_repository,
         LocalFileReconstructor(),
+        hasher,
     )
 
 
@@ -121,7 +122,10 @@ class TestPull:
         sync_root = tmp_path / "root"
         sync_root.mkdir()
         destination = sync_root / "f.txt"  # does not exist locally yet
-        chunk_hash = ChunkHash(algorithm=ChunkAlgorithm.SHA256, digest="a" * 64)
+        chunk_hash = ChunkHash(
+            algorithm=ChunkAlgorithm.SHA256,
+            digest="3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7",  # noqa: E501  (sha256 of b"data")
+        )
         metadata = ChunkMetadata("c1", 0, 4, 0, chunk_hash)
         peer_collection = ChunkCollection(
             source_path=Path("irrelevant"), chunk_size=4, total_size=4, chunks=(metadata,)
@@ -141,7 +145,10 @@ class TestPull:
         """pull() must not touch the transport at all — it only receives."""
         sync_root = tmp_path / "root"
         sync_root.mkdir()
-        chunk_hash = ChunkHash(algorithm=ChunkAlgorithm.SHA256, digest="a" * 64)
+        chunk_hash = ChunkHash(
+            algorithm=ChunkAlgorithm.SHA256,
+            digest="3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7",  # noqa: E501  (sha256 of b"data")
+        )
         metadata = ChunkMetadata("c1", 0, 4, 0, chunk_hash)
         peer_collection = ChunkCollection(
             source_path=Path("irrelevant"), chunk_size=4, total_size=4, chunks=(metadata,)
@@ -263,3 +270,105 @@ class TestResumablePush:
 
         assert result.transferred_count == 3
         assert len(transport.sent) == 3
+
+
+class TestLayoutAnnouncement:
+    """The push announces its layout and filters by the peer's answer (ADR-0034).
+
+    Hash-only reuse omits chunks whose digest the peer holds anywhere;
+    that omission is only safe when the peer acknowledged the layout
+    announcement, because only then can it place held content at the
+    positions the pushed layout assigns. Without the acknowledgement the
+    sender must fall back to same-offset filtering, where "bytes already
+    present" and "bytes in the right place" are the same statement.
+    """
+
+    def _manifests(self) -> tuple[ChunkCollection, ChunkCollection]:
+        """A sender file and a peer baseline whose chunks swapped positions.
+
+        Both digests are known to both sides; every chunk's digest is
+        held by the peer, but at the *other* offset. Hash-only matching
+        reuses both; same-offset matching transfers both.
+        """
+        import hashlib
+
+        def _meta(index: int, offset: int, data: bytes) -> ChunkMetadata:
+            return ChunkMetadata(
+                chunk_id=f"chunk-{index}",
+                index=index,
+                size=len(data),
+                offset=offset,
+                chunk_hash=ChunkHash(
+                    algorithm=ChunkAlgorithm.SHA256,
+                    digest=hashlib.sha256(data).hexdigest(),
+                ),
+            )
+
+        current = ChunkCollection(
+            source_path=Path("f.txt"),
+            chunk_size=4,
+            total_size=8,
+            chunks=(_meta(0, 0, b"AAAA"), _meta(1, 4, b"BBBB")),
+        )
+        swapped = ChunkCollection(
+            source_path=Path("f.txt"),
+            chunk_size=4,
+            total_size=8,
+            chunks=(_meta(0, 0, b"BBBB"), _meta(1, 4, b"AAAA")),
+        )
+        return current, swapped
+
+    async def test_push_announces_the_layout_it_will_send(self, tmp_path: Path) -> None:
+        sync_root = tmp_path / "root"
+        sync_root.mkdir()
+        (sync_root / "f.txt").write_bytes(b"AAAABBBB")
+        current, swapped = self._manifests()
+        manifest_exchange = FakeManifestExchangeTransport()
+        manifest_exchange.manifests[("dev-b", "f.txt")] = swapped
+        use_case = _use_case(manifest_exchange, FakeTransferTransport(), FakeChunkRepository())
+        strategy = FixedSizeChunkingStrategy(chunk_size=4)
+
+        await use_case.push(_peer("dev-b"), sync_root, "f.txt", strategy, chunk_size=4)
+
+        assert len(manifest_exchange.announced) == 1
+        announced_path, announced = manifest_exchange.announced[0]
+        assert announced_path == "f.txt"
+        assert announced.fingerprint == collection_fingerprint(current)
+        assert announced.collection.chunk_count == 2
+
+    async def test_acknowledged_layout_enables_hash_only_filtering(self, tmp_path: Path) -> None:
+        sync_root = tmp_path / "root"
+        sync_root.mkdir()
+        (sync_root / "f.txt").write_bytes(b"AAAABBBB")
+        _, swapped = self._manifests()
+        manifest_exchange = FakeManifestExchangeTransport(acknowledge_layouts=True)
+        manifest_exchange.manifests[("dev-b", "f.txt")] = swapped
+        transport = FakeTransferTransport()
+        use_case = _use_case(manifest_exchange, transport, FakeChunkRepository())
+        strategy = FixedSizeChunkingStrategy(chunk_size=4)
+
+        result = await use_case.push(_peer("dev-b"), sync_root, "f.txt", strategy, chunk_size=4)
+
+        # Every digest is held by the peer somewhere, and the peer said
+        # it can place held content: nothing crosses the wire.
+        assert result.transferred_count == 0
+        assert transport.sent == []
+
+    async def test_unacknowledged_peer_gets_conservative_filtering(self, tmp_path: Path) -> None:
+        """A pre-0034 peer cannot place held content: shifted chunks re-send."""
+        sync_root = tmp_path / "root"
+        sync_root.mkdir()
+        (sync_root / "f.txt").write_bytes(b"AAAABBBB")
+        _, swapped = self._manifests()
+        manifest_exchange = FakeManifestExchangeTransport(acknowledge_layouts=False)
+        manifest_exchange.manifests[("dev-b", "f.txt")] = swapped
+        transport = FakeTransferTransport()
+        use_case = _use_case(manifest_exchange, transport, FakeChunkRepository())
+        strategy = FixedSizeChunkingStrategy(chunk_size=4)
+
+        result = await use_case.push(_peer("dev-b"), sync_root, "f.txt", strategy, chunk_size=4)
+
+        # Same digests, different offsets: without the acknowledgement
+        # the sender must not assume the peer can reposition them.
+        assert result.transferred_count == 2
+        assert len(transport.sent) == 2

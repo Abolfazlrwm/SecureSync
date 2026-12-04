@@ -123,9 +123,28 @@ class DeltaCalculator:
     matching stays correct regardless of which
     :class:`~securesync.domain.chunking.ChunkingStrategy` produced
     either manifest — see ADR-0009.
+
+    Reuse-by-hash has one precondition: the peer that omits a reused
+    chunk's bytes must be able to place that chunk's content at the
+    position the *current* manifest assigns it. When the receiving
+    side has announced it can do that repositioning (ADR-0034's layout
+    announcement), hash-only matching is sound and content-defined
+    chunking's byte savings survive an offset shift. When it has not,
+    pass ``require_same_offset=True``: a chunk then only counts as
+    reusable when the baseline holds the same digest at the *same
+    offset*, which makes "bytes already present" and "bytes in the
+    right place" the same statement — the guarantee a seeding receiver
+    (which fills unsent regions from its existing file) actually
+    relies on.
     """
 
-    def compute(self, baseline: ChunkCollection | None, current: ChunkCollection) -> DeltaPlan:
+    def compute(
+        self,
+        baseline: ChunkCollection | None,
+        current: ChunkCollection,
+        *,
+        require_same_offset: bool = False,
+    ) -> DeltaPlan:
         """Diff ``current`` against ``baseline``.
 
         Args:
@@ -135,6 +154,11 @@ class DeltaCalculator:
                 or ``None`` if this file has never been synced before.
             current: The freshly computed manifest to classify. Every
                 chunk must already carry a populated ``chunk_hash``.
+            require_same_offset: Count a chunk as reusable only when
+                the baseline holds the same content digest at the same
+                byte offset. Default ``False`` matches by digest alone
+                (ADR-0009); ``True`` is the conservative mode for a
+                peer that cannot reposition held content (ADR-0034).
 
         Returns:
             A :class:`DeltaPlan` with one entry per chunk of
@@ -153,13 +177,18 @@ class DeltaCalculator:
                 f"baseline recorded for {baseline.source_path!r}"
             )
 
-        known_hashes = self._known_hashes(baseline)
+        if require_same_offset:
+            known: frozenset[tuple[int, ChunkHash]] | frozenset[ChunkHash] = self._known_positions(
+                baseline
+            )
+        else:
+            known = self._known_hashes(baseline)
         entries = tuple(
             ChunkDeltaEntry(
                 metadata=metadata,
                 action=(
                     ChunkAction.REUSE
-                    if self._require_hash(metadata) in known_hashes
+                    if self._is_reusable(metadata, known, require_same_offset)
                     else ChunkAction.TRANSFER
                 ),
             )
@@ -173,12 +202,46 @@ class DeltaCalculator:
         )
 
     @staticmethod
+    def _is_reusable(
+        metadata: ChunkMetadata,
+        known: frozenset[tuple[int, ChunkHash]] | frozenset[ChunkHash],
+        require_same_offset: bool,
+    ) -> bool:
+        """Whether ``metadata``'s bytes are already held by the baseline.
+
+        With ``require_same_offset`` the check is (offset, digest);
+        without it, the digest alone — see :meth:`compute`.
+        """
+        chunk_hash = DeltaCalculator._require_hash(metadata)
+        if require_same_offset:
+            return (metadata.offset, chunk_hash) in known
+        return chunk_hash in known
+
+    @staticmethod
     def _known_hashes(baseline: ChunkCollection | None) -> frozenset[ChunkHash]:
         """Collect every distinct content digest recorded in ``baseline``."""
         if baseline is None:
             return frozenset()
         return frozenset(
             chunk.chunk_hash for chunk in baseline.chunks if chunk.chunk_hash is not None
+        )
+
+    @staticmethod
+    def _known_positions(
+        baseline: ChunkCollection | None,
+    ) -> frozenset[tuple[int, ChunkHash]]:
+        """Collect every (offset, digest) pair recorded in ``baseline``.
+
+        Offsets alone don't identify content — two layouts can place
+        different bytes at the same offset — so the pair is what a
+        same-position match checks.
+        """
+        if baseline is None:
+            return frozenset()
+        return frozenset(
+            (chunk.offset, chunk.chunk_hash)
+            for chunk in baseline.chunks
+            if chunk.chunk_hash is not None
         )
 
     @staticmethod

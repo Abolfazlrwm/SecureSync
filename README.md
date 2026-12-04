@@ -106,7 +106,7 @@ flowchart LR
   the network settings that shaped the last transfer
 - A `securesync` CLI (init / config / status / peers / sync / pull / daemon
   / trust) and YAML configuration with graceful shutdown
-- 938 tests at 95% line coverage, property-based tests for the decoders
+- 967 tests at 94% line coverage, property-based tests for the decoders
   and the chunk engine, and a security suite covering path traversal,
   replay, and handshake impersonation
 

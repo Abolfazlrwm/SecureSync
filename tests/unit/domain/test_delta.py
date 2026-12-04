@@ -165,3 +165,95 @@ class TestDeltaPlanProperties:
         assert plan.reuse_count == plan.current.chunk_count - plan.transfer_count
         assert plan.reuse_count == 1
         assert plan.transfer_count == 2
+
+
+class TestSameOffsetMatching:
+    """`require_same_offset` makes reuse position-stable (ADR-0034).
+
+    Hash-only reuse omits a chunk's bytes wherever the baseline holds
+    the digest; that omission is only safe when the receiver can place
+    held content at the position the *current* manifest assigns it.
+    The conservative mode ties reuse to the baseline holding the same
+    digest at the same offset — "bytes already present" and "bytes in
+    the right place" become the same statement.
+    """
+
+    def test_same_hash_same_offset_reuses(self) -> None:
+        path = Path("/f.bin")
+        baseline = _collection(path, [_metadata(0, chunk_hash=_hash("a"))])
+        current = _collection(path, [_metadata(0, chunk_hash=_hash("a"))])
+
+        plan = DeltaCalculator().compute(
+            baseline=baseline, current=current, require_same_offset=True
+        )
+
+        assert plan.transfer_count == 0
+        assert plan.reuse_count == 1
+
+    def test_same_hash_shifted_offset_transfers(self) -> None:
+        """The CDC shift case: same digest, new position, must transfer."""
+        path = Path("/f.bin")
+        baseline = _collection(path, [_metadata(0, chunk_hash=_hash("a"))])
+        shifted = ChunkMetadata(
+            chunk_id="chunk-0",
+            index=0,
+            size=4,
+            offset=8,  # moved by an insertion earlier in the file
+            chunk_hash=_hash("a"),
+        )
+        current = _collection(path, [shifted])
+
+        plan = DeltaCalculator().compute(
+            baseline=baseline, current=current, require_same_offset=True
+        )
+
+        assert plan.transfer_count == 1
+
+    def test_same_offset_different_hash_transfers(self) -> None:
+        """The same position holding different bytes is not reusable."""
+        path = Path("/f.bin")
+        baseline = _collection(path, [_metadata(0, chunk_hash=_hash("a"))])
+        current = _collection(path, [_metadata(0, chunk_hash=_hash("b"))])
+
+        plan = DeltaCalculator().compute(
+            baseline=baseline, current=current, require_same_offset=True
+        )
+
+        assert plan.transfer_count == 1
+
+    def test_hash_matching_is_unaffected_by_the_flag(self) -> None:
+        """Without the flag, a shifted chunk with a known digest reuses."""
+        path = Path("/f.bin")
+        baseline = _collection(path, [_metadata(0, chunk_hash=_hash("a"))])
+        shifted = ChunkMetadata(
+            chunk_id="chunk-0",
+            index=0,
+            size=4,
+            offset=8,
+            chunk_hash=_hash("a"),
+        )
+        current = _collection(path, [shifted])
+
+        plan = DeltaCalculator().compute(baseline=baseline, current=current)
+
+        assert plan.transfer_count == 0
+
+    def test_position_match_requires_both_parts(self) -> None:
+        """A baseline chunk at the right offset with the wrong bytes transfers."""
+        path = Path("/f.bin")
+        baseline = _collection(
+            path,
+            [_metadata(0, chunk_hash=_hash("a")), _metadata(1, chunk_hash=_hash("b"))],
+        )
+        current = _collection(
+            path,
+            [_metadata(0, chunk_hash=_hash("b")), _metadata(1, chunk_hash=_hash("a"))],
+        )
+
+        plan = DeltaCalculator().compute(
+            baseline=baseline, current=current, require_same_offset=True
+        )
+
+        # Both chunks swapped positions: hash-only matching would reuse
+        # both; position matching must transfer both.
+        assert plan.transfer_count == 2

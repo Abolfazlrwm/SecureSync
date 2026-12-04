@@ -334,6 +334,51 @@ bytes". Peers that never send the chunk keys get today's behaviour
 byte-for-byte, and a peer receiving them without understanding them
 ignores the keys — no protocol version bump, in either direction.
 
+## Delta layout announcement (ADR-0034)
+
+Content-defined chunking (ADR-0033) cut boundaries that follow the
+bytes, which exposed a gap in the delta path: "the peer holds a chunk
+with this digest" stopped implying "at the offset this push assigns
+it". A push that omits chunks by digest alone, against a receiver that
+fills unsent regions from its existing file, used to assemble stale
+bytes into the new offsets after any length-changing edit — silently.
+
+The fix rides the same request/response the push already makes. The
+request gains two optional keys, sent only by a sender about to push:
+
+```text
+"announced_fingerprint": "<64-hex sha256 over the file's full layout>"
+"announced_layout":      {"source_path": "<relative path>",
+                          "chunk_size": <n>, "total_size": <n>,
+                          "chunks": [ ... full per-chunk metadata ... ]}
+```
+
+and the response gains one:
+
+```text
+"layout_ack": true
+```
+
+A receiver that validates the announcement (entry count and byte sizes
+bounded like the push receiver's `PushLimits`, a contiguous layout from
+offset 0, a SHA-256 digest on every entry, and the declared fingerprint
+matching the layout it claims to describe) stores it, keyed by
+(relative path, fingerprint), for the push that follows; the response's
+`layout_ack` tells the sender that hash-only delta filtering is safe.
+Any failure — missing, malformed, oversized, fingerprint-inconsistent —
+answers without the key, and the sender falls back to conservative
+same-offset filtering, which is correct against every release. The
+announcement replaces the sender's local source path with the relative
+path, so the wire never carries absolute paths.
+
+On the receiver side the layout drives placement (omitted chunks' bytes
+are re-positioned from the receiver's own held content) and a
+finalize-time verification: the assembled image commits only when every
+declared digest matches the bytes actually placed. Peers that predate
+the announcement ignore all three keys; no protocol version bump in
+either direction. The reasoning, the compatibility matrix and the
+rejected alternatives are in ADR-0034.
+
 ## Open questions
 
 - Exact fragment reassembly strategy for `CHUNK_DATA` on very large files.

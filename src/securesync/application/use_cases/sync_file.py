@@ -43,21 +43,23 @@ from securesync.application.use_cases.chunk_file import ChunkFileUseCase
 from securesync.application.use_cases.conflict_resolution import LastWriterWinsStrategy
 from securesync.application.use_cases.transfer_chunks import UploadChunksUseCase
 from securesync.domain.chunk import Chunk, ChunkCollection, collection_fingerprint
-from securesync.domain.chunk_exceptions import ChunkSourceNotFoundError
-from securesync.domain.chunking import ChunkingStrategy, ChunkRepository
+from securesync.domain.chunk_exceptions import ChunkSourceAccessError, ChunkSourceNotFoundError
+from securesync.domain.chunking import ChunkHasher, ChunkingStrategy, ChunkRepository
 from securesync.domain.conflict import MergeStrategy, VersionVector
 from securesync.domain.delta import DeltaCalculator
 from securesync.domain.manifest_exchange import (
+    AnnouncedLayout,
     ManifestExchangeTransport,
     ManifestWithVersion,
 )
 from securesync.domain.networking import Peer
-from securesync.domain.reconstruction import FileReconstructor
+from securesync.domain.reconstruction import ByteMove, FileReconstructor
 from securesync.domain.sync_direction import (
     SyncDirection,
     SyncDirectionDecision,
     SyncDirectionResolver,
 )
+from securesync.shared.exceptions import ChunkEngineError
 
 logger = structlog.get_logger(__name__)
 
@@ -88,6 +90,7 @@ class SyncFileUseCase:
         upload_use_case: UploadChunksUseCase,
         chunk_repository: ChunkRepository,
         file_reconstructor: FileReconstructor,
+        hasher: ChunkHasher,
         local_version_provider: LocalVersionProvider | None = None,
         direction_resolver: SyncDirectionResolver | None = None,
         received_files: RecentlyReceivedFiles | None = None,
@@ -112,6 +115,10 @@ class SyncFileUseCase:
                 saved as the new baseline once sync completes.
             file_reconstructor: Writes downloaded chunks into the
                 local file at their correct offset.
+            hasher: Computes content digests for the pull-side
+                verification pass — an assembled image commits only
+                after every range provably matches the digests the
+                peer's manifest declared (ADR-0034).
             local_version_provider: Optional callable returning the
                 local `VersionVector` for a given relative path. When
                 provided, `sync` uses it together with the peer's
@@ -131,6 +138,7 @@ class SyncFileUseCase:
         self._upload_use_case = upload_use_case
         self._chunk_repository = chunk_repository
         self._file_reconstructor = file_reconstructor
+        self._hasher = hasher
         self._local_version_provider = local_version_provider
         self._direction_resolver = direction_resolver or SyncDirectionResolver()
         self._received_files = received_files
@@ -172,13 +180,24 @@ class SyncFileUseCase:
         current = await self._calculate_hashes_use_case.build_manifest(
             source_path, strategy, chunk_size=chunk_size
         )
-        peer_mv = await self._manifest_exchange.request_manifest(peer, relative_path)
-        # ADR-0032: fingerprint the complete layout being pushed and
-        # find out what the peer already holds of exactly this layout —
+        # ADR-0032: fingerprint the complete layout being pushed, and
+        # ADR-0034: announce that layout to the peer alongside the
+        # manifest request. A peer that stores and acknowledges the
+        # layout can re-position content it already holds, which is
+        # what makes hash-only delta filtering safe when the pushed
+        # layout has moved chunks to new offsets; a peer that doesn't
+        # acknowledge (older release, refused announcement) gets the
+        # conservative same-offset filtering instead.
+        fingerprint = collection_fingerprint(current)
+        peer_mv = await self._manifest_exchange.request_manifest(
+            peer,
+            relative_path,
+            announced_layout=AnnouncedLayout(fingerprint=fingerprint, collection=current),
+        )
+        # Find out what the peer already holds of exactly this layout —
         # a parked partial from an interrupted earlier attempt. Chunks
         # whose indices are parked are not re-sent; the wire carries
         # only what is actually missing.
-        fingerprint = collection_fingerprint(current)
         resume_indices = self._resume_indices(peer_mv, fingerprint)
         if resume_indices:
             logger.info(
@@ -196,7 +215,26 @@ class SyncFileUseCase:
             else None
         )
 
-        upload_plan = self._calculator.compute(baseline=peer_collection, current=current)
+        # ADR-0034: hash-only matching omits chunks whose digest the
+        # peer holds anywhere; that omission is only safe when the peer
+        # acknowledged the layout announcement, because only then can
+        # it place held content at the new offsets. Without the
+        # acknowledgement, a chunk must also sit at the same offset —
+        # "bytes already present" and "bytes in the right place" are
+        # then the same statement, which is what a seeding receiver
+        # actually relies on.
+        layout_acknowledged = peer_mv.layout_acknowledged if peer_mv is not None else False
+        upload_plan = self._calculator.compute(
+            baseline=peer_collection,
+            current=current,
+            require_same_offset=not layout_acknowledged,
+        )
+        if layout_acknowledged:
+            logger.debug(
+                "push_layout_acknowledged",
+                peer_id=peer.device_id,
+                relative_path=relative_path,
+            )
         planned = upload_plan.chunks_to_transfer
         transferable = [m for m in planned if m.index not in resume_indices]
         skip_indices = resume_indices
@@ -282,34 +320,131 @@ class SyncFileUseCase:
         if peer_manifest is None:
             return SyncFileResult(transferred_count=0)
 
+        # ADR-0034: hash-only matching, plus placement. This device
+        # holds the peer's complete manifest, so every chunk the plan
+        # reuses can be placed at the peer's declared offset even when
+        # that offset differs from where the local baseline has the
+        # same digest — the repositioning a push receiver needs an
+        # announcement for, a pull gets for free. Reused chunks'
+        # bytes are copied from the seeded local copy; only chunks the
+        # peer serves cross the wire.
         download_plan = self._calculator.compute(baseline=current, current=peer_manifest)
-        transferred_count = 0
-        if download_plan.transfer_count > 0:
-            # Record BEFORE the first byte is written: the watcher can
-            # outrun the bookkeeping below, and its suppression must
-            # already be in place by the time the file changes on disk.
-            if self._received_files is not None:
-                self._received_files.record(relative_path)
-            hashes = [
-                metadata.chunk_hash.digest
-                for metadata in download_plan.chunks_to_transfer
-                if metadata.chunk_hash is not None
-            ]
-            async for chunk in self._manifest_exchange.request_chunks(peer, relative_path, hashes):
-                await asyncio.to_thread(
-                    self._file_reconstructor.write_chunk_at_offset, source_path, chunk
-                )
-                transferred_count += 1
-
-        final_manifest = (
-            await self._calculate_hashes_use_case.build_manifest(
-                source_path, strategy, chunk_size=chunk_size
+        # Same digests at the same offsets, but a different overall
+        # layout (collection fingerprint covers offsets and sizes, the
+        # per-chunk plan does not) means the file must be re-laid-out
+        # even though nothing crosses the wire.
+        needs_relayout = (
+            collection_fingerprint(current) != collection_fingerprint(peer_manifest)
+            and current.chunk_count > 0
+            and peer_manifest.chunk_count > 0
+        )
+        if download_plan.transfer_count == 0 and not needs_relayout:
+            await asyncio.to_thread(self._chunk_repository.save, current)
+            logger.info(
+                "file_pulled",
+                peer_id=peer.device_id,
+                relative_path=relative_path,
+                transferred_count=0,
             )
-            if transferred_count
-            else current
+            return SyncFileResult(transferred_count=0)
+
+        # Record BEFORE the first byte is written: the watcher can
+        # outrun the bookkeeping below, and its suppression must
+        # already be in place by the time the file changes on disk.
+        if self._received_files is not None:
+            self._received_files.record(relative_path)
+
+        # Assemble into temporary scratch files — never into the live
+        # file: an interrupted or failed pull must leave the old version
+        # intact, the same guarantee pushes already get from their
+        # receiver (ADR-0026). Arriving chunks go into an unseeded
+        # scratch; held content is placed straight from the read-only
+        # local file at its baseline offsets, because writing arrivals
+        # into a seeded scratch would destroy the baseline regions the
+        # placement pass reads.
+        scratch = await asyncio.to_thread(
+            self._file_reconstructor.begin_partial, source_path, seed=False
+        )
+        local_offsets: dict[str, int] = {}
+        for held in current.chunks:
+            if held.chunk_hash is not None:
+                local_offsets.setdefault(held.chunk_hash.digest, held.offset)
+        received: set[int] = set()
+        try:
+            if download_plan.transfer_count > 0:
+                hashes = [
+                    metadata.chunk_hash.digest
+                    for metadata in download_plan.chunks_to_transfer
+                    if metadata.chunk_hash is not None
+                ]
+                async for chunk in self._manifest_exchange.request_chunks(
+                    peer, relative_path, hashes
+                ):
+                    await asyncio.to_thread(
+                        self._file_reconstructor.write_chunk_at_offset, scratch, chunk
+                    )
+                    received.add(chunk.metadata.index)
+
+            # Place every chunk the plan reused: same digest, position
+            # the peer's layout assigns it, bytes from the local copy.
+            # A reused chunk whose bytes this device cannot produce
+            # means the local baseline didn't actually hold it — a
+            # plan/manifest mismatch — so the pull fails closed rather
+            # than committing a hole.
+            moves: list[ByteMove] = []
+            for entry in peer_manifest.chunks:
+                if entry.index in received:
+                    moves.append(
+                        ByteMove(
+                            source_index=0,
+                            source_offset=entry.offset,
+                            destination_offset=entry.offset,
+                            size=entry.size,
+                        )
+                    )
+                    continue
+                digest = entry.chunk_hash.digest if entry.chunk_hash is not None else None
+                source_offset = local_offsets.get(digest) if digest is not None else None
+                if source_offset is None:
+                    raise ChunkEngineError(
+                        f"pull plan reuses chunk {entry.index} of {relative_path!r} "
+                        "whose bytes are not held locally; refusing to assemble a hole"
+                    )
+                moves.append(
+                    ByteMove(
+                        source_index=1,
+                        source_offset=source_offset,
+                        destination_offset=entry.offset,
+                        size=entry.size,
+                    )
+                )
+            image = await asyncio.to_thread(
+                self._file_reconstructor.assemble_image,
+                [scratch, source_path],
+                moves,
+                total_size=peer_manifest.total_size,
+            )
+        except (ChunkEngineError, OSError) as exc:
+            self._file_reconstructor.abort_partial(scratch)
+            raise ChunkSourceAccessError(
+                f"failed to pull {relative_path!r} from {peer.device_id}: {exc}"
+            ) from exc
+        if not self._verify_pulled_image(image, peer_manifest):
+            self._file_reconstructor.abort_partial(image)
+            self._file_reconstructor.abort_partial(scratch)
+            raise ChunkEngineError(
+                f"pulled image for {relative_path!r} does not match the peer's "
+                "declared digests; refusing to commit"
+            )
+        await asyncio.to_thread(self._file_reconstructor.commit_partial, source_path, image)
+        self._file_reconstructor.abort_partial(scratch)
+        transferred_count = len(received)
+
+        final_manifest = await self._calculate_hashes_use_case.build_manifest(
+            source_path, strategy, chunk_size=chunk_size
         )
         await asyncio.to_thread(self._chunk_repository.save, final_manifest)
-        if transferred_count and self._received_files is not None:
+        if self._received_files is not None:
             # The bytes just written came from the peer, not a local
             # edit. Mark it so the watcher (if one runs) doesn't treat
             # its own echo as a user edit and bump this device's
@@ -489,6 +624,31 @@ class SyncFileUseCase:
         if peer_manifest.partial.fingerprint != fingerprint:
             return frozenset()
         return peer_manifest.partial.indices
+
+    def _verify_pulled_image(self, image: Path, peer_manifest: ChunkCollection) -> bool:
+        """Hash every declared range of a pulled image against the peer's manifest.
+
+        The pull-side analogue of the push receiver's layout
+        verification (ADR-0034): placement and transfer are both
+        trusted only after the assembled image provably matches every
+        digest the peer declared. A pull that cannot prove itself
+        refuses to commit instead of writing a subtly wrong file.
+        """
+        for entry in peer_manifest.chunks:
+            declared = entry.chunk_hash
+            if declared is None:
+                return False
+            try:
+                with image.open("rb") as file:
+                    file.seek(entry.offset)
+                    data = file.read(entry.size)
+            except OSError:
+                return False
+            if len(data) != entry.size:
+                return False
+            if self._hasher.hash(data).digest != declared.digest:
+                return False
+        return True
 
     async def _filter_chunks_to_upload(
         self,

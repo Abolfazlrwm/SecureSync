@@ -36,6 +36,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A data-integrity bug in the delta path, found by running the real
+  two-device flow with content-defined chunking enabled (ADR-0034): a
+  length-changing edit — a 1 KiB header inserted at a file's start —
+  shifted every chunk offset behind it while their digests survived,
+  and the push receiver filled the unsent regions from its existing
+  file at the old offsets. The committed file was new content on top
+  of stale bytes: grown by the insertion's length, everything behind
+  the edit sitting a thousand bytes early, no error anywhere. The pull
+  path had the same digest/offset gap and wrote into the live file
+  besides. Both directions now work off a layout the sender announces
+  over the manifest exchange and the receiver acknowledges: hash-only
+  delta filtering only when the peer can place held content, placement
+  of omitted chunks from a pristine source, and a hash-for-hash
+  verification of the whole assembled image before anything commits.
+  An unacknowledging peer (an older release, a refused announcement)
+  gets conservative same-offset filtering instead — correct on any
+  version, just more bytes on the wire. Every committed file, pushed
+  or pulled, is now either provably matching its declared digests or
+  not committed, and pulls assemble into a scratch file instead of
+  writing into the live one. Pinned end-to-end over real TCP by
+  `tests/integration/test_cdc_delta_sync.py`, which fails against the
+  pre-fix code exactly the way the manual reproduction did.
 - The README's Known Limitations still described the pre-1.9.0 world:
   it said tombstone reconciliation was roadmap work and that
   compression, resumable transfers, and bandwidth limiting did not

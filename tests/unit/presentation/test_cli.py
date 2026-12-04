@@ -440,7 +440,7 @@ class TestStatusCommand:
 
         assert result.exit_code == 0
         assert "tracked: 3 (2 live, 1 tombstoned)" in result.stdout
-        assert "chunk baselines: 0" in result.stdout
+        assert "chunk baselines: 0 file(s), 0 chunks (from the chunk cache)" in result.stdout
         assert "Tombstone acknowledgements (ADR-0030)" in result.stdout
         assert "recorded: 2" in result.stdout
         assert "oldest" in result.stdout and "newest" in result.stdout
@@ -463,6 +463,102 @@ class TestStatusCommand:
         assert "gone.bin" in result.stdout and "tombstoned" in result.stdout
         assert "report.md" in result.stdout and "live" in result.stdout
         assert "notes.txt" in result.stdout
+
+    def test_reports_store_without_daemon_only_tables(self, _fake_home: Path) -> None:
+        """A device that has only ever pushed never ran the daemon, so its
+        store has no ``tombstone_acks`` table (only the daemon bootstrap
+        creates it). status is read-only: it adapts to the schema it
+        finds instead of crashing or creating anything.
+
+        Regression: the two-device demo pushed with the CLI, then asked
+        for status, and the summary crashed with ``no such table:
+        tombstone_acks``.
+        """
+        self._write_config(_fake_home)
+
+        import asyncio
+        from datetime import UTC, datetime
+
+        from securesync.domain.conflict import VersionVector
+        from securesync.domain.metadata import FileMetadata
+        from securesync.infrastructure.metadata.sqlite_metadata_repository import (
+            SqliteMetadataRepository,
+        )
+
+        (_fake_home / "storage").mkdir(parents=True, exist_ok=True)
+
+        async def build() -> None:
+            metadata = SqliteMetadataRepository(str(_fake_home / "storage" / "metadata.db"))
+            await metadata.connect()
+            await metadata.save_file_metadata(
+                FileMetadata(
+                    "report.md",
+                    VersionVector({"laptop": 2}),
+                    datetime.now(UTC),
+                )
+            )
+            await metadata.close()
+
+        asyncio.run(build())
+
+        result = runner.invoke(app, ["status", "-c", "config.yaml", "--files"])
+
+        assert result.exit_code == 0
+        assert "tracked: 1 (1 live, 0 tombstoned)" in result.stdout
+        # No daemon has ever run here, so there are no acknowledgements.
+        assert "Tombstone acknowledgements" not in result.stdout
+        assert "report.md" in result.stdout and "live" in result.stdout
+
+    def test_chunk_baselines_come_from_the_chunk_cache(self, _fake_home: Path) -> None:
+        """Chunk baselines live in the chunk cache manifests — no live path
+        writes the database's chunk rows, so counting those would always
+        print zero. status counts chunks from the manifests instead, and
+        the per-file view joins them by resolved path.
+        """
+        self._write_config(_fake_home)
+        self._seed_store(_fake_home)
+
+        import asyncio
+
+        from securesync.domain.chunk import (
+            ChunkAlgorithm,
+            ChunkCollection,
+            ChunkHash,
+            ChunkMetadata,
+        )
+        from securesync.infrastructure.chunking.file_chunk_repository import (
+            FileChunkRepository,
+        )
+
+        collection = ChunkCollection(
+            source_path=(_fake_home / "sync" / "report.md").resolve(),
+            chunk_size=65536,
+            total_size=3 * 65536,
+            chunks=tuple(
+                ChunkMetadata(
+                    chunk_id=f"report-{i}",
+                    index=i,
+                    size=65536,
+                    offset=i * 65536,
+                    chunk_hash=ChunkHash(algorithm=ChunkAlgorithm.SHA256, digest="ab" * 32),
+                )
+                for i in range(3)
+            ),
+        )
+
+        async def build() -> None:
+            repo = FileChunkRepository(_fake_home / "storage" / "chunks")
+            await asyncio.to_thread(repo.save, collection)
+
+        asyncio.run(build())
+
+        result = runner.invoke(app, ["status", "-c", "config.yaml", "--files"])
+
+        assert result.exit_code == 0
+        assert "chunk baselines: 1 file(s), 3 chunks (from the chunk cache)" in result.stdout
+        assert "report.md" in result.stdout and "chunks=3 (192.0 KiB)" in result.stdout
+        # notes.txt has no manifest — say so instead of a silent zero.
+        assert "notes.txt" in result.stdout and "no baseline manifest" in result.stdout
 
     def test_without_files_flag_omits_the_per_file_table(self, _fake_home: Path) -> None:
         self._write_config(_fake_home)

@@ -17,7 +17,7 @@ Encrypted peer-to-peer file synchronization, built from scratch in Python.
 
 The documentation is rendered at
 [securesync-zeta.vercel.app](https://securesync-zeta.vercel.app):
-architecture, the protocol spec, the security model, and all 27 ADRs.
+architecture, the protocol spec, the security model, and all 32 ADRs.
 The [demo page](https://securesync-zeta.vercel.app/demo/) plays a
 recorded two-device run, and the script behind it ships in
 [demo/run-demo.sh](demo/run-demo.sh) if you would rather run it
@@ -93,7 +93,7 @@ flowchart LR
   step on the receiving side
 - A `securesync` CLI (init / config / status / peers / sync / pull / daemon
   / trust) and YAML configuration with graceful shutdown
-- 881 tests at 95% line coverage, property-based tests for the decoders
+- 913 tests at 95% line coverage, property-based tests for the decoders
   and the chunk engine, and a security suite covering path traversal,
   replay, and handshake impersonation
 
@@ -185,7 +185,7 @@ The main sections are `storage` (sync directory, database path, chunk size),
 - [docs/deployment.md](docs/deployment.md) — Docker, docker-compose, systemd
 - [docs/troubleshooting.md](docs/troubleshooting.md) — symptoms and fixes
 - [docs/development.md](docs/development.md) — local setup, testing conventions
-- [docs/adr/](docs/adr/) — all 27 architecture decision records
+- [docs/adr/](docs/adr/) — all 32 architecture decision records
 - [CHANGELOG.md](CHANGELOG.md) — what changed in each release
 
 ## Benchmarks

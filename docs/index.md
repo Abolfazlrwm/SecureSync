@@ -4,7 +4,14 @@ SecureSync keeps a folder in sync between two machines that can reach
 each other on the network. There is no server in the middle. The devices
 find each other over mDNS, prove who they are with Ed25519 identity keys,
 and move data over an encrypted TCP connection. When a file changes, only
-the chunks that changed are sent, not the whole file. The
+the chunks that changed are sent, not the whole file. The wire itself
+compresses when zlib can actually shrink a payload (negotiated per
+session, bomb-guarded on the receiving side), an optional token-bucket
+cap paces transfers on a shared or metered link, and a push interrupted
+by a dropped connection resumes where it stopped instead of restarting.
+`securesync status` reports what the device knows: files, chunk
+baselines, tombstone acknowledgement ages, storage, and the network
+settings that shaped the last transfer. The
 [demo page](demo.md) shows a full two-device run before you install
 anything.
 

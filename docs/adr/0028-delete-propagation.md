@@ -144,7 +144,9 @@ through the normal direction resolver. Deferred.
 - Tombstones now grow unboundedly in the metadata store (they always
   did; propagation makes them matter more). A periodic
   reconciliation/garbage-collection pass is roadmap work, not a
-  correctness gap.
+  correctness gap. *(Since resolved: [ADR-0030](0030-tombstone-reconciliation.md)
+  implements that periodic pass, with holder acknowledgements and a
+  retention window.)*
 - What remains deliberately out of scope: pulling *from* the deleting
   device during the one-shot window is unaffected (its manifest is
   gone, so the pull transfers nothing and the copy stays until the

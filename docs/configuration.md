@@ -36,6 +36,25 @@ storage:
   # Chunk size in bytes; must match FixedSizeChunkingStrategy's default
   # unless you have a reason to change it.
   chunk_size: 4194304  # 4 MiB
+  # Which chunking strategy decides chunk boundaries (ADR-0033):
+  #   "fixed"            - cut every `chunk_size` bytes (default)
+  #   "content-defined"  - cut where a rolling fingerprint over the
+  #                        actual bytes crosses a threshold, so edits
+  #                        that shift the file's layout (an insertion
+  #                        near the top) do not invalidate every stored
+  #                        chunk. Costs honest pure-Python CPU per byte
+  #                        (~200x slower than fixed, measured in
+  #                        benchmarks/bench_cdc.py); opt-in for a reason.
+  # Switching a deployment between strategies re-chunks every baseline
+  # at its next sync — correct (chunks are content-addressed) but the
+  # first transfer pays for the whole file again.
+  chunking_strategy: "fixed"
+  # Target mean chunk length for the content-defined strategy, in
+  # bytes; a power of two between 64 KiB and 16 MiB. The strategy
+  # derives its minimum (avg/4) and maximum (avg*4) bounds from this.
+  # The realized mean lands somewhat above the target — the benchmark
+  # buffer's chunks average ~1.17 MiB against the 1 MiB default.
+  cdc_avg_chunk_size: 1048576  # 1 MiB
   # Whether the daemon watches sync_directory and syncs a file to every
   # online peer the moment it settles (create/modify/delete/move).
   # Default true. Set false to react only to peer discovery, like

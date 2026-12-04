@@ -19,6 +19,7 @@ for, so it is not the bottleneck.
 |---|---|
 | Hashing speed | `benchmarks/bench_hashing.py` |
 | Chunking throughput | `benchmarks/bench_chunking.py` |
+| Content-defined chunking savings & CPU cost | `benchmarks/bench_cdc.py` |
 | Encryption speed | `benchmarks/networking_benchmarks.py` |
 | Networking overhead | `benchmarks/networking_benchmarks.py` |
 | Compression savings & CPU cost | `benchmarks/bench_compression.py` |
@@ -39,6 +40,51 @@ for, so it is not the bottleneck.
 |---|---|
 | 100 MB | 386 MB/s |
 | 10 GB | 384 MB/s |
+
+### Content-defined chunking (ADR-0033)
+
+The **edit-savings table is deterministic** — the file, the edit and
+the chunking algorithm decide it, not the machine. An 8 MiB seeded
+file is chunked before and after two edit patterns, and the re-sent
+bytes are what the after-manifest would push whose chunk hashes the
+before-side does not hold:
+
+| Edit scenario | Strategy | Re-sent | Of file |
+|---|---|---|---|
+| 1 KiB inserted at file start | fixed 4 MiB | 8,389,631 B | 100.0% |
+| 1 KiB inserted at file start | content-defined 1 MiB | 962,668 B | 11.5% |
+| 64 KiB overwritten at 6.5 MiB | fixed 4 MiB | 4,194,304 B | 50.0% |
+| 64 KiB overwritten at 6.5 MiB | content-defined 1 MiB | 721,342 B | 8.6% |
+
+The fixed rows are flat by construction: boundaries sit at absolute
+offsets, so an insertion near the top shifts every chunk (the
+overwrite re-sends the whole 4 MiB chunk containing it). The
+content-defined rows re-send only the chunks overlapping the edit
+region — the feature's whole point.
+
+The **CPU price is real and is the reason the strategy is opt-in**.
+Measured on the development machine, uninstrumented (median of runs;
+`python -m benchmarks.bench_cdc` for your numbers):
+
+| Strategy (8 MiB file) | Median | Throughput |
+|---|---|---|
+| fixed 4 MiB chunks | ~7 ms | ~1.0–1.2 GB/s |
+| content-defined 1 MiB | ~1.8 s | ~4.6 MB/s |
+
+Roughly 200× slower, because the gear hash pays pure-Python per-byte
+work where fixed chunking pays none. Chunking runs once per local
+edit, not per transfer or per peer, so the trade is "CPU once now"
+versus "re-send most of the file over the link". A note on
+methodology: the suite's standard `measure()` rows also profile
+memory via `tracemalloc`, whose per-allocation tracking inflates a
+Python loop that allocates an integer per byte by more than an order
+of magnitude (the benchmark prints that row too, clearly labelled) —
+the planning number is the uninstrumented one above.
+
+The realized chunk-size distribution lands somewhat above the
+configured target: the benchmark buffer's 7 chunks average ~1.17 MiB
+against the 1 MiB default, one of them at the 4 MiB hard cap. Plan
+manifest and cache sizing against the observed distribution.
 
 ### Wire compression (ADR-0029)
 

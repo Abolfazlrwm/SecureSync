@@ -5,7 +5,12 @@ This directory holds SecureSync's benchmark suite. See
 what's measured, how, and why.
 
 **Status:** populated. `bench_hashing.py` and `bench_chunking.py` cover
-the chunk engine; `bench_handshake.py` and `networking_benchmarks.py`
+the chunk engine; `bench_cdc.py` measures ADR-0033's content-defined
+chunking — the deterministic, machine-independent edit-savings table
+(what a shifted edit re-sends, fixed versus content-defined) and the
+per-byte CPU cost of the gear-hash loop, with an uninstrumented
+throughput row alongside the suite's standard memory-profiled one;
+`bench_handshake.py` and `networking_benchmarks.py`
 cover the handshake and transfer paths; `bench_compression.py` measures
 ADR-0029's wire savings (deterministic, machine-independent) and its CPU
 cost; `bench_resume.py` measures what a retry after a mid-file

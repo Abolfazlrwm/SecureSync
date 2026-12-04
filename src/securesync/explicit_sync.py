@@ -41,15 +41,16 @@ from securesync.application.use_cases.calculate_chunk_hashes import CalculateChu
 from securesync.application.use_cases.chunk_file import ChunkFileUseCase
 from securesync.application.use_cases.sync_file import SyncFileUseCase
 from securesync.application.use_cases.transfer_chunks import UploadChunksUseCase
+from securesync.domain.chunking import ChunkingStrategy
 from securesync.domain.conflict import VersionVector
 from securesync.domain.metadata import FileMetadata
 from securesync.domain.networking import Peer, PeerAddress, PeerCapabilities, PeerIdentity
 from securesync.domain.sync_direction import SyncDirectionResolver
+from securesync.infrastructure.chunking import build_chunking_strategy
 from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
 from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
 from securesync.infrastructure.chunking.sha256_hash_provider import SHA256HashProvider
 from securesync.infrastructure.chunking.streaming_chunk_reader import (
-    FixedSizeChunkingStrategy,
     StreamingChunkReader,
 )
 from securesync.infrastructure.config.yaml_config_loader import YamlConfigLoader
@@ -196,7 +197,11 @@ async def sync_paths(
             local_version_provider=_local_version,
             direction_resolver=SyncDirectionResolver(),
         )
-        strategy = FixedSizeChunkingStrategy(chunk_size=config.storage.chunk_size)
+        strategy = build_chunking_strategy(
+            config.storage.chunking_strategy,
+            chunk_size=config.storage.chunk_size,
+            cdc_avg_chunk_size=config.storage.cdc_avg_chunk_size,
+        )
 
         outcomes: list[FileSyncOutcome] = []
         for relative_path in relative_paths:
@@ -226,7 +231,7 @@ async def _sync_one(
     peer: Peer,
     sync_root: Path,
     relative_path: str,
-    strategy: FixedSizeChunkingStrategy,
+    strategy: ChunkingStrategy,
     *,
     chunk_size: int,
     device_id: str,

@@ -51,6 +51,23 @@ class StorageConfig:
     # Duplicated as a plain literal rather than imported, since domain code
     # must not depend on infrastructure — see ADR-0001.
     chunk_size: int = 4 * 1024 * 1024
+    # Which chunking strategy decides chunk boundaries (ADR-0033):
+    # "fixed" cuts every `chunk_size` bytes; "content-defined" cuts
+    # where a rolling fingerprint over the actual bytes crosses a
+    # threshold, so edits that shift the file's layout (an insertion
+    # near the top) do not invalidate every stored chunk. "fixed" is
+    # the default — content-defined buys delta savings on shifted
+    # edits at the cost of honest pure-Python CPU per byte, measured
+    # in benchmarks/bench_cdc.py, and switching a deployment between
+    # strategies re-chunks every baseline on its next sync (correct
+    # by construction — chunks are content-addressed — but the first
+    # transfer pays for the whole file again).
+    chunking_strategy: str = "fixed"
+    # Target mean chunk length for the content-defined strategy, in
+    # bytes; a power of two in [64 KiB, 16 MiB]. The strategy derives
+    # its minimum (avg/4) and maximum (avg*4) bounds from this. Fixed
+    # chunking ignores it.
+    cdc_avg_chunk_size: int = 1024 * 1024
     # Whether the daemon watches `sync_directory` and syncs a file the
     # moment it is created or modified. Opt-out, not opt-in: continuous
     # syncing is the daemon's reason to exist (ADR-0006 wired the

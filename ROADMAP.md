@@ -7,8 +7,15 @@
   via a `watchdog` adapter behind a domain port, wired into the daemon.
 - **Chunk engine** - streaming, bounded-memory chunking (fixed-size by
   default, 4 MiB, configurable) with SHA-256 hashing. The chunking
-  strategy is a pluggable port, so content-defined chunking (FastCDC or
-  similar) can slot in later without touching callers.
+  strategy is a pluggable port.
+- **Content-defined chunking** (ADR-0033) - an opt-in second strategy
+  on the same port: boundaries follow the bytes (FastCDC-style gear
+  hash, deterministic table), so edits that shift a file's layout re-send
+  only the region around the edit — 11.5% of an 8 MiB file after a 1 KiB
+  insertion versus 100% for fixed boundaries. The price is honest
+  pure-Python per-byte CPU (~4.6 MB/s versus ~1 GB/s, measured in
+  `benchmarks/bench_cdc.py`), which is why fixed-size remains the
+  default and the choice is one config line.
 - **Wire compression** (ADR-0029) - negotiated on the manifest exchange,
   applied per frame only when zlib actually shrinks the payload, with
   decompression bounded so a compressed frame cannot inflate past the
@@ -87,7 +94,7 @@
   peer discovery, one by the filesystem watcher — the latter now also
   proves a deletion propagating to the peer), plus property-based
   tests for the decoders and chunking, and security tests for path
-  traversal, replay, and handshake impersonation. 913 tests, 95%
+  traversal, replay, and handshake impersonation. 938 tests, 95%
   coverage.
 
 ## Next up
@@ -99,7 +106,9 @@
 
 - Merkle tree chunk verification (the chunk port leaves room for it, but
   plain SHA-256 per chunk is sufficient at current scale).
-- Content-defined chunking (reserved behind the `ChunkingStrategy` port).
+- Making content-defined chunking the default (it shipped opt-in in
+  1.10.0; promoting it is a decision about the CPU tradeoff, not a
+  feature gap — see ADR-0033).
 - CRDT-style merging of concurrent edits to the same file.
 - Multi-language client implementations.
 - NAT traversal and relaying; SecureSync targets machines that can reach

@@ -110,6 +110,40 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `securesync status` no longer crashes on a store created without the
+  daemon. The `tombstone_acks` table is created by the daemon bootstrap,
+  not by the metadata repository the CLI push path uses, so a device
+  that has only ever pushed (the exact shape the two-device demo
+  exercises) hit `no such table: tombstone_acks` the moment it asked
+  for status. The read-only summary now adapts to the schema it finds:
+  a store without the daemon-only tables reports zero acknowledgements
+  instead of failing, and still creates nothing. Found by running the
+  demo against a push-only laptop; regression test in the CLI suite.
+- `securesync status` now reports chunk baselines from the chunk cache
+  manifests, which is where both sides actually record them — the push
+  path stores the sender's baseline there, and the receiving daemon
+  re-records the completed file's baseline from the bytes on disk. The
+  metadata database's chunk rows are written by no live path, so the
+  old summary printed `chunk baselines: 0` and a per-file
+  `chunks=0` on every real device, sender and receiver alike. The
+  summary now reads `1 file(s), 12 chunks (from the chunk cache)` and
+  the `--files` view joins each tracked file to its manifest by
+  resolved path, showing `chunks=12 (765.7 KiB)` or an explicit `no
+  baseline manifest` rather than a silent zero.
+- The demo gained a `securesync status --files` step between the edit
+  push and the trust-store check, so the recorded run shows the
+  read-only state window (baselines, version vector, storage, network
+  settings) alongside the transfer itself. The recorded assets are now
+  reproducible instead of hand-frozen: a new
+  `scripts/render_demo_assets.py` runs the real demo and writes
+  `docs/assets/demo-session.cast` and the animated
+  `demo-run.svg` from its actual output (only the ephemeral tempdir
+  name and pid are masked in `--check` mode), so the demo page can
+  never drift from what the script prints.
+- The documentation matched the suite again: README, ROADMAP, and the
+  landing page now cite 913 tests (the counts had drifted to 881, 874,
+  and 911 across the 1.8 development), and the ADR count is 32
+  everywhere it is claimed.
 - The Release workflow creates GitHub releases with an explicit title.
   The 1.8.0 release came out untitled because newer `gh` versions no
   longer default the title to the tag name; the release page showed the

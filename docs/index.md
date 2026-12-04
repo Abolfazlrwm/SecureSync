@@ -8,7 +8,7 @@ the chunks that changed are sent, not the whole file. The
 [demo page](demo.md) shows a full two-device run before you install
 anything.
 
-It is a beta. The core works and is tested hard: 874 tests, 95% line
+It is a beta. The core works and is tested hard: 913 tests, 95% line
 coverage, and end-to-end tests that sync real files between two
 processes over real sockets — one driving the daemon's watcher, one
 driving peer discovery — on every push. That said, it is built for
@@ -58,7 +58,7 @@ case for a project at this stage, so put it to use:
 - [Performance](performance.md): recorded benchmarks and how they were
   measured.
 
-The 27 [ADRs](adr/README.md) record the design decisions and their
+The 32 [ADRs](adr/README.md) record the design decisions and their
 reasoning, including
 [ADR 0027](adr/0027-handshake-transcript-binding-gap.md), where a
 suspected handshake replay break turned out to be false on testing, but

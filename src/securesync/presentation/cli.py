@@ -302,18 +302,32 @@ def _store_stats(db_path: Path) -> dict[str, Any] | None:
 
     connection = _open_read_only(db_path)
     try:
-        total, deleted = connection.execute(
-            "SELECT COUNT(*), SUM(is_deleted) FROM files"
-        ).fetchone()
+        # Schema varies with how this device has been used: the
+        # tombstone_acks table is created by the daemon bootstrap (ADR-0030
+        # wiring), not by the metadata repository the CLI push path uses, so
+        # a device that has only ever pushed holds a store without it.
+        # status is read-only — it adapts to the schema it finds instead of
+        # requiring one or creating anything.
+        tables = {
+            name
+            for (name,) in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        total, deleted = (0, 0)
+        if "files" in tables:
+            total, deleted = connection.execute(
+                "SELECT COUNT(*), SUM(is_deleted) FROM files"
+            ).fetchone()
         deleted = deleted or 0
-        chunks = connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-        acks = connection.execute(
-            "SELECT COUNT(*), MIN(acked_at), MAX(acked_at) FROM tombstone_acks"
-        ).fetchone()
+        acks = (0, None, None)
+        if "tombstone_acks" in tables:
+            acks = connection.execute(
+                "SELECT COUNT(*), MIN(acked_at), MAX(acked_at) FROM tombstone_acks"
+            ).fetchone()
         return {
             "files_total": total,
             "files_deleted": deleted,
-            "chunks": chunks,
             "acks_total": acks[0],
             "acks_oldest": acks[1],
             "acks_newest": acks[2],
@@ -322,21 +336,58 @@ def _store_stats(db_path: Path) -> dict[str, Any] | None:
         connection.close()
 
 
-def _per_file_rows(db_path: Path) -> list[tuple[str, str, int, bool]]:
-    """Every tracked file: (path, version vector JSON, chunk count, tombstoned)."""
+def _per_file_rows(db_path: Path) -> list[tuple[str, str, bool]]:
+    """Every tracked file: (path, version vector JSON, tombstoned).
+
+    An empty list when the store predates the files table entirely — the
+    same read-only schema tolerance as ``_store_stats``. Chunk counts are
+    not read from the database: no live path writes chunk rows there, so
+    the numbers would always be zero (see ``_manifest_baselines``).
+    """
     connection = _open_read_only(db_path)
     try:
+        tables = {
+            name
+            for (name,) in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if "files" not in tables:
+            return []
         cursor = connection.execute(
-            "SELECT f.file_path, f.version_vector, f.is_deleted, "
-            "(SELECT COUNT(*) FROM chunks c WHERE c.file_path = f.file_path) "
+            "SELECT f.file_path, f.version_vector, f.is_deleted "
             "FROM files f ORDER BY f.file_path"
         )
-        return [
-            (path, vector, chunks, bool(deleted))
-            for path, vector, chunks, deleted in cursor.fetchall()
-        ]
+        return [(path, vector, bool(deleted)) for path, vector, deleted in cursor.fetchall()]
     finally:
         connection.close()
+
+
+def _manifest_baselines(chunk_dir: Path) -> dict[str, tuple[int, int]]:
+    """Map a resolved source path to ``(chunk count, total bytes)``.
+
+    The chunk cache is where both sides actually keep chunk baselines —
+    one JSON manifest per file, keyed by a digest of the resolved path
+    (see ``FileChunkRepository``). The push path records the sender's
+    baseline there, and the receiving daemon re-records the completed
+    file's baseline from the bytes on disk; the metadata database's chunk
+    rows are not written by any live path. Corrupt or unreadable manifests
+    are skipped rather than failing a read-only report.
+    """
+    baselines: dict[str, tuple[int, int]] = {}
+    if not chunk_dir.is_dir():
+        return baselines
+    import orjson
+
+    for manifest_path in chunk_dir.glob("*.json"):
+        try:
+            payload = orjson.loads(manifest_path.read_bytes())
+            source = str(payload["source_path"])
+            chunks = payload["chunks"]
+            baselines[source] = (len(chunks), int(payload.get("total_size", 0)))
+        except (OSError, orjson.JSONDecodeError, KeyError, TypeError, ValueError):
+            continue
+    return baselines
 
 
 def _days_ago(iso_timestamp: str, now: Any) -> str:
@@ -401,7 +452,12 @@ def status(
             f"  tracked: {stats['files_total']} "
             f"({live} live, {stats['files_deleted']} tombstoned)"
         )
-        typer.echo(f"  chunk baselines: {stats['chunks']}")
+        baselines = _manifest_baselines(chunk_dir)
+        baseline_chunks = sum(count for count, _ in baselines.values())
+        typer.echo(
+            f"  chunk baselines: {len(baselines)} file(s), "
+            f"{baseline_chunks} chunks (from the chunk cache)"
+        )
 
         if stats["acks_total"]:
             now = datetime.now(UTC)
@@ -417,9 +473,15 @@ def status(
             if rows:
                 typer.echo("\nPer-file")
                 shown = rows[:50]
-                for path, vector, chunks, deleted in shown:
+                sync_root = sync_dir.resolve()
+                for path, vector, deleted in shown:
                     state = "tombstoned" if deleted else "live"
-                    typer.echo(f"  {path}  chunks={chunks}  vector={vector}  {state}")
+                    baseline = baselines.get(str(sync_root / path))
+                    if baseline is None:
+                        chunk_note = "no baseline manifest"
+                    else:
+                        chunk_note = f"chunks={baseline[0]} ({_human_size(baseline[1])})"
+                    typer.echo(f"  {path}  {chunk_note}  vector={vector}  {state}")
                 if len(rows) > len(shown):
                     typer.echo(f"  ... and {len(rows) - len(shown)} more")
 

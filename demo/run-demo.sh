@@ -106,6 +106,10 @@ securesync sync sync/report.md --peer 127.0.0.1:22010 2>/dev/null
 step "The NAS copy now ends with"
 tail -1 "$NAS/sync/report.md"
 
+step "What the laptop recorded so far: securesync status --files"
+# Read-only: reads the metadata store and the chunk cache, touches no daemon.
+securesync status --files
+
 step "First contact pinned the NAS identity on the laptop (trust-on-first-use)"
 python3 - "$LAPTOP/storage/trusted_peers.json" <<'EOF'
 import json, sys

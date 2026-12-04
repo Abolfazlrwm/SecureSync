@@ -31,8 +31,8 @@ Only the latest release line receives security fixes.
 
 | Version | Supported |
 |---|---|
-| 1.7.x | Yes |
-| < 1.7 | No |
+| 1.9.x | Yes |
+| < 1.9 | No |
 | `main` | Best effort (unstable) |
 
 ## Threat Model Summary

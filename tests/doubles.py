@@ -36,6 +36,8 @@ from securesync.domain.conflict import VersionVector
 from securesync.domain.events import FileSystemEvent
 from securesync.domain.identity import IdentityKeyPair, IdentityProvider, TrustedPeerRepository
 from securesync.domain.manifest_exchange import (
+    AnnouncedLayout,
+    AnnouncedLayoutStore,
     DeleteAcknowledgement,
     ManifestExchangeTransport,
     ManifestWithVersion,
@@ -434,6 +436,39 @@ class FakeTombstoneAckRepository(TombstoneAckRepository):
         self.forgotten.append(file_path)
 
 
+class FakeAnnouncedLayoutStore(AnnouncedLayoutStore):
+    """In-memory fake ``AnnouncedLayoutStore`` — records everything for assertions.
+
+    Behaves like :class:`InMemoryAnnouncedLayoutStore` without expiry:
+    tests control retention explicitly, so an entry stays until a test
+    clears it. ``recorded``/``cleared`` log the calls for assertions.
+    """
+
+    def __init__(self) -> None:
+        """Initialize empty."""
+        self._layouts: dict[tuple[str, str], AnnouncedLayout] = {}
+        self.recorded: list[tuple[str, AnnouncedLayout]] = []
+        self.cleared: list[tuple[str, str]] = []
+
+    def record(self, relative_path: str, layout: AnnouncedLayout) -> bool:
+        """Store the layout and remember the call."""
+        self._layouts[(relative_path, layout.fingerprint)] = layout
+        self.recorded.append((relative_path, layout))
+        return True
+
+    def lookup(self, relative_path: str, fingerprint: str) -> AnnouncedLayout | None:
+        """Return the stored layout, or ``None`` when nothing matches."""
+        return self._layouts.get((relative_path, fingerprint))
+
+    def clear(self, relative_path: str, fingerprint: str) -> None:
+        """Drop the matching entry and remember the call."""
+        self._layouts.pop((relative_path, fingerprint), None)
+        self.cleared.append((relative_path, fingerprint))
+
+    def expire(self) -> None:
+        """No-op: fakes don't age state behind tests' backs."""
+
+
 class FakeManifestExchangeTransport(ManifestExchangeTransport):
     """In-memory fake ``ManifestExchangeTransport`` — no sockets, no encryption.
 
@@ -443,9 +478,16 @@ class FakeManifestExchangeTransport(ManifestExchangeTransport):
     the version vector, and
     ``chunks[(device_id, relative_path)] = [chunk, ...]`` to control
     what ``request_chunks`` can actually hand back.
+
+    ``acknowledge_layouts`` decides how the fake answers ADR-0034
+    layout announcements: ``True`` (default — a current-release peer)
+    records every announcement in ``announced_layouts`` and answers
+    ``layout_acknowledged=True``; ``False`` (a pre-0034 peer) ignores
+    announcements and never acknowledges, which drives the sender's
+    conservative-fallback tests.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, acknowledge_layouts: bool = True) -> None:
         """Initialize with empty manifest and chunk maps."""
         self.manifests: dict[tuple[str, str], ChunkCollection] = {}
         self.versions: dict[tuple[str, str], VersionVector] = {}
@@ -454,9 +496,29 @@ class FakeManifestExchangeTransport(ManifestExchangeTransport):
         self.chunks: dict[tuple[str, str], list[Chunk]] = {}
         self.delete_calls: list[tuple[str, str, VersionVector]] = []
         self.delete_acks: dict[str, tuple[bool, str]] = {}
+        #: ADR-0034: whether this fake behaves like a peer that
+        #: understands layout announcements.
+        self.acknowledge_layouts = acknowledge_layouts
+        #: ADR-0034: announcements this peer accepted, keyed like
+        #: ``manifests``; every announcement is recorded here even when
+        #: unacknowledged, so tests can assert on what was sent.
+        self.announced: list[tuple[str, AnnouncedLayout]] = []
+        self._layout_store = FakeAnnouncedLayoutStore()
 
-    async def request_manifest(self, peer: Peer, relative_path: str) -> ManifestWithVersion | None:
+    async def request_manifest(
+        self,
+        peer: Peer,
+        relative_path: str,
+        *,
+        announced_layout: AnnouncedLayout | None = None,
+    ) -> ManifestWithVersion | None:
         """Return the seeded manifest for ``(peer.device_id, relative_path)``, if any."""
+        if announced_layout is not None:
+            self.announced.append((relative_path, announced_layout))
+        acknowledged = False
+        if announced_layout is not None and self.acknowledge_layouts:
+            self._layout_store.record(relative_path, announced_layout)
+            acknowledged = True
         collection = self.manifests.get((peer.device_id, relative_path))
         partial = self.partials.get((peer.device_id, relative_path))
         if collection is None and partial is None:
@@ -470,7 +532,12 @@ class FakeManifestExchangeTransport(ManifestExchangeTransport):
             collection = ChunkCollection(
                 source_path=Path(relative_path), chunk_size=1, total_size=0, chunks=()
             )
-        return ManifestWithVersion(collection=collection, version=version, partial=partial)
+        return ManifestWithVersion(
+            collection=collection,
+            version=version,
+            partial=partial,
+            layout_acknowledged=acknowledged,
+        )
 
     async def notify_delete(
         self, peer: Peer, relative_path: str, tombstone_vector: VersionVector

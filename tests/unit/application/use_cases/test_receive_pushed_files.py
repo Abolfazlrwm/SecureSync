@@ -21,14 +21,27 @@ from securesync.application.use_cases.receive_pushed_files import (
     ReceivePushedFilesUseCase,
     _PendingFile,
 )
-from securesync.domain.chunk import Chunk, ChunkAlgorithm, ChunkHash, ChunkMetadata
+from securesync.domain.chunk import (
+    Chunk,
+    ChunkAlgorithm,
+    ChunkCollection,
+    ChunkHash,
+    ChunkMetadata,
+    collection_fingerprint,
+)
 from securesync.domain.conflict import VersionVector
+from securesync.domain.manifest_exchange import AnnouncedLayout
 from securesync.domain.metadata import FileMetadata
 from securesync.domain.transfer import IncomingPush, ParkedPartial
 from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
 from securesync.infrastructure.chunking.partial_transfer_registry import PartialTransferRegistry
 from securesync.infrastructure.chunking.sha256_hash_provider import SHA256HashProvider
-from tests.doubles import FakeMetadataRepository, FakeTransferTransport
+from tests.doubles import (
+    FakeAnnouncedLayoutStore,
+    FakeChunkRepository,
+    FakeMetadataRepository,
+    FakeTransferTransport,
+)
 
 _DEVICE_ID = "receiver"
 
@@ -727,3 +740,287 @@ class TestResumableTransfers:
 
         assert partial.exists(), "the parked partial was discarded on idleness"
         assert "parked.bin" in use_case._pending
+
+
+class TestLayoutAssembly:
+    """Layout-mode assemblies (ADR-0034): place, verify, or refuse.
+
+    The regression that motivated the mechanism: a CDC delta push omits
+    chunks whose digests the receiver holds while the edit shifted every
+    offset behind it. The receiver must place held content at the
+    positions the sender's layout declares — from a pristine source —
+    and verify the whole image before anything is committed.
+    """
+
+    async def _wait_for_bytes(self, path: Path, expected: bytes) -> None:
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while asyncio.get_running_loop().time() < deadline:
+            if await asyncio.to_thread(self._file_has_bytes, path, expected):
+                return
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"{path} never reached the expected bytes")
+
+    @staticmethod
+    def _file_has_bytes(path: Path, expected: bytes) -> bool:
+        return path.exists() and path.read_bytes() == expected
+
+    async def _run(
+        self,
+        sync_root: Path,
+        store: FakeAnnouncedLayoutStore,
+        transport: _OpenEndedTransport,
+        repo: FakeChunkRepository,
+    ) -> ReceivePushedFilesUseCase:
+        metadata = FakeMetadataRepository()
+        use_case = ReceivePushedFilesUseCase(
+            transport=transport,
+            sync_root=sync_root,
+            file_reconstructor=LocalFileReconstructor(),
+            metadata_repo=metadata,
+            own_device_id=_DEVICE_ID,
+            hasher=SHA256HashProvider(),
+            chunk_repository=repo,
+            partial_registry=PartialTransferRegistry(
+                sync_root / "partial_transfers.json", retention_days=7
+            ),
+            announced_layouts=store,
+        )
+        runner = asyncio.create_task(use_case.run_forever())
+        return use_case, runner  # type: ignore[return-value]
+
+    async def test_shifted_layout_push_completes_byte_identical(self, tmp_path: Path) -> None:
+        """The corruption regression: a CDC edit that shifts every offset.
+
+        The destination holds the old file; the sender's new layout
+        declares the same held digests at shifted offsets; only the
+        edited first chunk arrives. The committed file must equal the
+        sender's version exactly.
+        """
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        # old: "OLD-HEAD-"(0-8) "aaaa|"(9-13) "bbbb|"(14-18) — 19 bytes
+        old_body = b"OLD-HEAD-" + b"aaaa|" + b"bbbb|"
+        # new: "NEW-HEAD-"(0-8) "xxxxxxxx"(9-16) "aaaa|"(17-21) "bbbb|"(22-26) — 27 bytes
+        new_body = b"NEW-HEAD-" + b"xxxxxxxx" + b"aaaa|" + b"bbbb|"
+        destination = sync_root / "report.md"
+        destination.write_bytes(old_body)
+
+        # The sender's declared layout over the NEW file: the first
+        # chunk carries the edit (and the region the insertion pushed
+        # around), the second holds a digest the receiver's baseline
+        # stores — at its OLD offset 14, not the new offset 22.
+        new_chunks = [
+            _chunk(new_body[0:22], index=0, offset=0),
+            _chunk(new_body[22:27], index=1, offset=22),
+        ]
+        new_collection = ChunkCollection(
+            source_path=Path("/sender/report.md"),
+            chunk_size=22,
+            total_size=len(new_body),
+            chunks=tuple(chunk.metadata for chunk in new_chunks),
+        )
+        fingerprint = collection_fingerprint(new_collection)
+
+        # The receiver's baseline: the OLD layout of the held content.
+        old_chunks = [
+            _chunk(old_body[0:9], index=0, offset=0),
+            _chunk(old_body[9:14], index=1, offset=9),
+            _chunk(old_body[14:19], index=2, offset=14),
+        ]
+        repo = FakeChunkRepository()
+        repo.save(
+            ChunkCollection(
+                source_path=destination,
+                chunk_size=16,
+                total_size=len(old_body),
+                chunks=tuple(chunk.metadata for chunk in old_chunks),
+            )
+        )
+
+        store = FakeAnnouncedLayoutStore()
+        store.record(
+            "report.md", AnnouncedLayout(fingerprint=fingerprint, collection=new_collection)
+        )
+
+        transport = _OpenEndedTransport()
+        use_case, runner = await self._run(sync_root, store, transport, repo)
+        try:
+            # The delta push carries only the edited first chunk.
+            transport.queue.put_nowait(
+                _push(
+                    "report.md",
+                    new_chunks[0],
+                    total_chunks=1,
+                    fingerprint=fingerprint,
+                    push_id="attempt-1",
+                )
+            )
+            await self._wait_for_bytes(destination, new_body)
+        finally:
+            runner.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await runner
+
+        assert destination.read_bytes() == new_body
+        assert _partials(sync_root) == []
+
+    async def test_verification_failure_refuses_the_commit(self, tmp_path: Path) -> None:
+        """A layout whose declared digests don't describe the placed bytes."""
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        destination = sync_root / "report.md"
+
+        # Baseline drift: the recorded baseline says the region at
+        # offset 4 holds a chunk digesting sha256(b"ZZZZ"), but the file
+        # on disk actually holds b"BBBB". The placement copies the disk
+        # bytes, and the verification pass must catch the mismatch
+        # instead of committing them.
+        destination.write_bytes(b"NEW!" + b"BBBB")
+        lie = ChunkMetadata(
+            chunk_id="chunk-1",
+            index=1,
+            size=4,
+            offset=4,
+            chunk_hash=ChunkHash(
+                algorithm=ChunkAlgorithm.SHA256, digest=hashlib.sha256(b"ZZZZ").hexdigest()
+            ),
+        )
+        new_collection = ChunkCollection(
+            source_path=Path("/sender/report.md"),
+            chunk_size=4,
+            total_size=8,
+            chunks=(_chunk(b"NEW!", index=0, offset=0).metadata, lie),
+        )
+        repo = FakeChunkRepository()
+        repo.save(
+            ChunkCollection(
+                source_path=destination,
+                chunk_size=4,
+                total_size=8,
+                chunks=(
+                    _chunk(b"NEW!", index=0, offset=0).metadata,
+                    ChunkMetadata(
+                        chunk_id="held-1",
+                        index=1,
+                        size=4,
+                        offset=4,
+                        chunk_hash=ChunkHash(
+                            algorithm=ChunkAlgorithm.SHA256,
+                            digest=hashlib.sha256(b"ZZZZ").hexdigest(),
+                        ),
+                    ),
+                ),
+            )
+        )
+
+        store = FakeAnnouncedLayoutStore()
+        store.record(
+            "report.md",
+            AnnouncedLayout(
+                fingerprint=collection_fingerprint(new_collection), collection=new_collection
+            ),
+        )
+
+        transport = _OpenEndedTransport()
+        use_case, runner = await self._run(sync_root, store, transport, repo)
+        try:
+            transport.queue.put_nowait(
+                _push(
+                    "report.md",
+                    _chunk(b"NEW!", index=0, offset=0),
+                    total_chunks=1,
+                    fingerprint=collection_fingerprint(new_collection),
+                    push_id="attempt-1",
+                )
+            )
+            # Give the receiver a moment to (wrongly) finalize if it
+            # were going to; then assert it did not.
+            await asyncio.sleep(0.2)
+        finally:
+            runner.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await runner
+
+        # The destination is exactly what it was: the drifted image was
+        # assembled, caught by verification, and never committed.
+        assert destination.read_bytes() == b"NEW!" + b"BBBB"
+
+    async def test_unplaceable_entry_refuses_the_commit(self, tmp_path: Path) -> None:
+        """The sender omits a chunk whose digest the baseline doesn't hold."""
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        destination = sync_root / "report.md"
+        destination.write_bytes(b"OLD")
+
+        missing = _chunk(b"never-held", index=1, offset=4)
+        layout_collection = ChunkCollection(
+            source_path=Path("/sender/report.md"),
+            chunk_size=4,
+            total_size=14,
+            chunks=(_chunk(b"NEW!", index=0, offset=0).metadata, missing.metadata),
+        )
+        repo = FakeChunkRepository()  # empty: nothing is placeable
+        store = FakeAnnouncedLayoutStore()
+        store.record(
+            "report.md",
+            AnnouncedLayout(
+                fingerprint=collection_fingerprint(layout_collection),
+                collection=layout_collection,
+            ),
+        )
+
+        transport = _OpenEndedTransport()
+        use_case, runner = await self._run(sync_root, store, transport, repo)
+        try:
+            transport.queue.put_nowait(
+                _push(
+                    "report.md",
+                    _chunk(b"NEW!", index=0, offset=0),
+                    total_chunks=1,
+                    fingerprint=collection_fingerprint(layout_collection),
+                    push_id="attempt-1",
+                )
+            )
+            await asyncio.sleep(0.2)
+        finally:
+            runner.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await runner
+
+        assert destination.read_bytes() == b"OLD"
+
+    async def test_finalized_assembly_clears_the_announcement(self, tmp_path: Path) -> None:
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        body = b"COMPLETE"
+        collection = ChunkCollection(
+            source_path=Path("/sender/report.md"),
+            chunk_size=16,
+            total_size=len(body),
+            chunks=(_chunk(body, index=0, offset=0).metadata,),
+        )
+        fingerprint = collection_fingerprint(collection)
+        store = FakeAnnouncedLayoutStore()
+        store.record("report.md", AnnouncedLayout(fingerprint=fingerprint, collection=collection))
+        repo = FakeChunkRepository()
+
+        transport = _OpenEndedTransport()
+        use_case, runner = await self._run(sync_root, store, transport, repo)
+        try:
+            transport.queue.put_nowait(
+                _push(
+                    "report.md",
+                    _chunk(body, index=0, offset=0),
+                    total_chunks=1,
+                    fingerprint=fingerprint,
+                    push_id="attempt-1",
+                )
+            )
+            await self._wait_for_bytes(sync_root / "report.md", body)
+        finally:
+            runner.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await runner
+
+        assert store.lookup("report.md", fingerprint) is None
+        assert ("report.md", fingerprint) in store.cleared

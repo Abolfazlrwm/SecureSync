@@ -211,6 +211,16 @@ class ParkedPartial:
             seeded; meaningless when ``dest_mtime_ns`` is ``None``.
         updated_at: Wall-clock seconds of the last accepted chunk —
             what the retention sweep ages out on.
+        layout_assembled: Whether the partial is being assembled under
+            an announced layout (ADR-0034). Layout-mode partials hold
+            bytes at the *sender's* offsets, which is only meaningful
+            together with the stored layout; a restored record with
+            this flag whose layout has expired must be discarded, not
+            resumed (committing it legacy-style would place held
+            content at stale offsets). ``False`` — and the absence of
+            the flag in records written before ADR-0034 — means the
+            pre-0034 seed-and-overwrite assembly, which resumes
+            unchanged.
     """
 
     relative_path: str
@@ -222,3 +232,4 @@ class ParkedPartial:
     dest_mtime_ns: int | None
     dest_size: int | None
     updated_at: float
+    layout_assembled: bool = False

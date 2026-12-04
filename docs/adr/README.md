@@ -38,6 +38,7 @@ gets a new ADR that says so and links back, rather than editing history).
 | [0031](0031-bandwidth-limiting-at-the-transfer-seam.md) | Bandwidth Limiting at the Transfer Seam | Accepted |
 | [0032](0032-resumable-transfers.md) | Resumable Transfers — Retries Continue Instead of Restart | Accepted |
 | [0033](0033-content-defined-chunking.md) | Content-Defined Chunking as an Opt-In Strategy | Accepted |
+| [0034](0034-delta-layout-announcement.md) | Delta Placement — Layout Announcement and Verification | Accepted |
 
 ## Template for new ADRs
 

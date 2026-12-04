@@ -54,6 +54,7 @@ from securesync.infrastructure.metadata.sqlite_metadata_repository import (
     SqliteMetadataRepository,
     SqliteTombstoneAckRepository,
 )
+from securesync.infrastructure.networking.announced_layout_store import InMemoryAnnouncedLayoutStore
 from securesync.infrastructure.networking.file_trusted_peer_repository import (
     FileTrustedPeerRepository,
 )
@@ -261,6 +262,12 @@ async def bootstrap(
     # into a bogus conflict (see received_file_registry's docstring).
     recently_received = RecentlyReceivedFiles()
 
+    # ADR-0034: layouts peers announce before pushing, so a delta push
+    # whose omitted chunks sit at shifted offsets can still be
+    # assembled exactly. Transient, bounded, memory-only state — the
+    # receiver needs a layout only while its push is in flight.
+    announced_layouts = InMemoryAnnouncedLayoutStore()
+
     # ADR-0032: persistence for parked partial transfers. `resume_
     # retention_days: 0` opts out entirely — no registry is built, the
     # receiver keeps the exact pre-1.9 discard-on-interrupt behaviour.
@@ -294,6 +301,7 @@ async def bootstrap(
         manifest_builder=_build_manifest_from_disk,
         received_files=recently_received,
         partial_registry=partial_registry,
+        announced_layouts=announced_layouts,
     )
     receive_pushes_task = asyncio.create_task(receive_pushed_files_use_case.run_forever())
 
@@ -336,6 +344,7 @@ async def bootstrap(
         delete_handler=remote_delete_applier.handle_delete,
         compression_enabled=config.network.compression_enabled,
         partial_inventory_provider=_partial_inventory,
+        announced_layouts=announced_layouts,
     )
     await manifest_exchange.start()
     stop_stack.append(manifest_exchange.stop)
@@ -364,6 +373,7 @@ async def bootstrap(
         upload_use_case=upload_use_case,
         chunk_repository=chunk_repository,
         file_reconstructor=LocalFileReconstructor(),
+        hasher=SHA256HashProvider(),
         local_version_provider=_local_version,
         direction_resolver=SyncDirectionResolver(),
         received_files=recently_received,

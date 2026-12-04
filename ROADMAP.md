@@ -16,6 +16,17 @@
   pure-Python per-byte CPU (~4.6 MB/s versus ~1 GB/s, measured in
   `benchmarks/bench_cdc.py`), which is why fixed-size remains the
   default and the choice is one config line.
+- **Delta placement** (ADR-0034) - the sender announces the chunk
+  layout it is about to push over the manifest exchange, the receiver
+  acknowledges it, and only then does delta filtering omit chunks by
+  digest alone. Omitted chunks' bytes are re-placed from the receiver's
+  own held content at the positions the pushed layout declares, and the
+  assembled image is verified hash-for-hash before it may commit — in
+  both directions. This is what makes content-defined chunking's byte
+  savings survive a length-changing edit, and it upgraded the whole
+  sync path: every committed file, pushed or pulled, is either
+  provably matching its declared digests or not committed, and pulls
+  assemble into a scratch file instead of the live one.
 - **Wire compression** (ADR-0029) - negotiated on the manifest exchange,
   applied per frame only when zlib actually shrinks the payload, with
   decompression bounded so a compressed frame cannot inflate past the
@@ -94,8 +105,8 @@
   peer discovery, one by the filesystem watcher — the latter now also
   proves a deletion propagating to the peer), plus property-based
   tests for the decoders and chunking, and security tests for path
-  traversal, replay, and handshake impersonation. 938 tests, 95%
-  coverage.
+  traversal, replay, and handshake impersonation. 967 tests, 94%
+  line coverage.
 
 ## Next up
 

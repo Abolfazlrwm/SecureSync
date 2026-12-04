@@ -55,6 +55,39 @@ class PartialInventory:
 
 
 @dataclass(frozen=True, slots=True)
+class AnnouncedLayout:
+    """A sender's declaration of the chunk layout it is about to push (ADR-0034).
+
+    A delta push omits the chunks whose content digests the receiver
+    already reported holding. For fixed-size chunking that omission is
+    position-stable, but content-defined boundaries follow the bytes:
+    one edit shifts every chunk behind it to a new offset while its
+    content — and therefore its digest — stays the same. A receiver
+    that fills unsent regions by seeding its existing file then
+    assembles stale bytes at the new offsets and commits a silently
+    corrupted file.
+
+    The layout is the missing information: per chunk of the pushed
+    file, its index, offset, size and content digest. A receiver that
+    stores it can rebuild the file exactly — arriving chunks are
+    written at their declared offsets, and every omitted chunk's bytes
+    are copied from the receiver's own seeded copy at the offset the
+    receiver's baseline assigned that digest. ``fingerprint`` binds
+    the layout to the push attempts that may use it (the same value
+    the push's ``manifest_fingerprint`` carries).
+
+    Attributes:
+        fingerprint: The manifest fingerprint of the announced layout.
+        collection: The sender's complete manifest for the file. Its
+            ``source_path`` is the sender's local path — meaningless
+            to the receiver, which must never resolve or store it.
+    """
+
+    fingerprint: str
+    collection: ChunkCollection
+
+
+@dataclass(frozen=True, slots=True)
 class ManifestWithVersion:
     """A peer's manifest paired with the VersionVector that describes its lineage.
 
@@ -69,11 +102,18 @@ class ManifestWithVersion:
             for it — the answer of peers without resumable-transfer
             support, and of any request for a file that is not
             mid-assembly.
+        layout_acknowledged: Whether the peer accepted and stored this
+            request's layout announcement (ADR-0034). ``False`` for
+            peers that predate the announcement — a sender must then
+            filter its push conservatively (same digest *and* same
+            offset) because an unacknowledged receiver cannot
+            reposition held content.
     """
 
     collection: ChunkCollection
     version: VersionVector | None
     partial: PartialInventory | None = None
+    layout_acknowledged: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,11 +136,79 @@ class DeleteAcknowledgement:
     reason: str
 
 
+class AnnouncedLayoutStore(ABC):
+    """Holds the layouts peers have announced they are about to push (ADR-0034).
+
+    The manifest exchange writes an announcement when a request
+    carries one and it validates; the push receiver reads it back when
+    a fingerprinted push arrives, so it can assemble the file from the
+    declared positions instead of assuming the receiver's baseline
+    layout still holds. Entries are transient state — the receiver
+    needs a layout only for the duration of the push that references
+    it — so the store bounds its own size and expires stale entries;
+    a lookup that misses is a legacy push, which the receiver handles
+    the pre-0034 way.
+    """
+
+    @abstractmethod
+    def record(self, relative_path: str, layout: AnnouncedLayout) -> bool:
+        """Store an announced layout for ``relative_path``.
+
+        Args:
+            relative_path: The sync-relative path the layout describes
+                (already validated by the transport's path guard).
+            layout: The announced layout to store.
+
+        Returns:
+            ``True`` if stored — the transport may acknowledge the
+            announcement. ``False`` if refused (invalid, oversized,
+            or the store is at capacity); the requester then falls
+            back to conservative filtering.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def lookup(self, relative_path: str, fingerprint: str) -> AnnouncedLayout | None:
+        """Return the announced layout matching path and fingerprint, if any.
+
+        A missing entry is not an error: it means the announcement
+        expired or was never made, and the push must be handled the
+        legacy way (or refused — never committed on a guessed
+        layout).
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def clear(self, relative_path: str, fingerprint: str) -> None:
+        """Drop the announcement for ``relative_path`` with ``fingerprint``.
+
+        Called when the assembly that used it finalizes or is
+        discarded. Must be safe to call when nothing matches.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def expire(self) -> None:
+        """Drop every announcement past its retention window.
+
+        Called periodically by the same housekeeping pass that sweeps
+        expired partial transfers, so an abandoned announcement cannot
+        accumulate.
+        """
+        raise NotImplementedError
+
+
 class ManifestExchangeTransport(ABC):
     """Requests a peer's chunk manifest, and specific chunks' bytes, for a file."""
 
     @abstractmethod
-    async def request_manifest(self, peer: Peer, relative_path: str) -> ManifestWithVersion | None:
+    async def request_manifest(
+        self,
+        peer: Peer,
+        relative_path: str,
+        *,
+        announced_layout: AnnouncedLayout | None = None,
+    ) -> ManifestWithVersion | None:
         """Request `peer`'s manifest for `relative_path`.
 
         Args:
@@ -110,6 +218,15 @@ class ManifestExchangeTransport(ABC):
                 absolute path — the two peers' sync directories
                 generally live at different absolute locations, so an
                 absolute path can't be a shared identifier between them.
+            announced_layout: This device's own layout for the file,
+                when the caller is about to push it (ADR-0034).
+                ``None`` for callers that only intend to read the
+                peer's state (pull, direction resolution, delete
+                negotiation). The peer stores the layout and
+                acknowledges it in the response if it understands the
+                announcement; a sender that pushes filtered chunks may
+                only rely on hash-only omission when the response
+                carries that acknowledgement.
 
         Returns:
             The peer's manifest + version vector for that file, or

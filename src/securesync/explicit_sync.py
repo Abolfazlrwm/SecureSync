@@ -194,6 +194,7 @@ async def sync_paths(
             upload_use_case=UploadChunksUseCase(transport),
             chunk_repository=chunk_repository,
             file_reconstructor=LocalFileReconstructor(),
+            hasher=SHA256HashProvider(),
             local_version_provider=_local_version,
             direction_resolver=SyncDirectionResolver(),
         )

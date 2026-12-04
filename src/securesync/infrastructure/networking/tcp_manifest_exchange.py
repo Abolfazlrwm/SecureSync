@@ -32,11 +32,20 @@ import msgpack  # type: ignore[import-untyped]
 import structlog
 
 from securesync.core.protocol import PacketType, ProtocolError
-from securesync.domain.chunk import Chunk, ChunkAlgorithm, ChunkCollection, ChunkHash, ChunkMetadata
+from securesync.domain.chunk import (
+    Chunk,
+    ChunkAlgorithm,
+    ChunkCollection,
+    ChunkHash,
+    ChunkMetadata,
+    collection_fingerprint,
+)
 from securesync.domain.chunking import ChunkRepository
 from securesync.domain.conflict import VersionVector
 from securesync.domain.crypto import AeadCipher
 from securesync.domain.manifest_exchange import (
+    AnnouncedLayout,
+    AnnouncedLayoutStore,
     DeleteAcknowledgement,
     ManifestExchangeTransport,
     ManifestWithVersion,
@@ -63,6 +72,22 @@ from securesync.infrastructure.networking.session_store import NoSessionError, S
 from securesync.shared.safe_path import UnsafePathError, resolve_within
 
 logger = structlog.get_logger(__name__)
+
+#: Largest layout a peer may announce, in chunk entries. Mirrors the
+#: push receiver's ``PushLimits.max_total_chunks`` — a layout larger
+#: than that could never be pushed chunk-by-chunk within the receiver's
+#: bookkeeping bounds, so announcing it is either hostile or useless.
+_MAX_ANNOUNCED_CHUNKS = 100_000
+
+#: Per-entry byte ceiling for an announced layout, mirroring the push
+#: receiver's ``PushLimits.max_chunk_size``: no legitimate chunk is
+#: larger, so no legitimate layout entry is either.
+_MAX_ANNOUNCED_CHUNK_BYTES = 64 * 1024 * 1024
+
+#: Whole-layout byte ceiling, mirroring ``PushLimits.max_file_size``:
+#: an announced layout may not describe a file the receiver would
+#: refuse to assemble anyway.
+_MAX_ANNOUNCED_FILE_BYTES = 64 * 1024 * 1024 * 1024
 
 
 class _MetadataLookup(Protocol):
@@ -126,6 +151,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         delete_handler: _DeleteHandler | None = None,
         compression_enabled: bool = True,
         partial_inventory_provider: _PartialInventoryProvider | None = None,
+        announced_layouts: AnnouncedLayoutStore | None = None,
     ) -> None:
         """Initialize the transport.
 
@@ -179,6 +205,16 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                 missing chunks. ``None`` — the answer of devices
                 without resumable transfers — leaves responses exactly
                 as they were.
+            announced_layouts: Optional store for the chunk layouts
+                peers announce they are about to push (ADR-0034).
+                When provided, a request that announces a layout has it
+                validated, stored, and acknowledged in the response —
+                which is what lets that peer's delta push omit chunks
+                whose digests this device already holds at *different*
+                offsets. ``None`` restores the pre-0034 behavior:
+                announcements are ignored (never acknowledged), and
+                the requesting peer falls back to conservative
+                same-offset filtering.
         """
         self._own_device_id = own_device_id
         self._listen_host = listen_host
@@ -192,6 +228,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         self._delete_handler = delete_handler
         self._compression_enabled = compression_enabled
         self._partial_inventory_provider = partial_inventory_provider
+        self._announced_layouts = announced_layouts
         self._active_connections = 0
         self._server: asyncio.Server | None = None
 
@@ -214,7 +251,13 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             self._server = None
             logger.info("manifest_exchange_stopped")
 
-    async def request_manifest(self, peer: Peer, relative_path: str) -> ManifestWithVersion | None:
+    async def request_manifest(
+        self,
+        peer: Peer,
+        relative_path: str,
+        *,
+        announced_layout: AnnouncedLayout | None = None,
+    ) -> ManifestWithVersion | None:
         """Request `peer`'s manifest + version for `relative_path`.
 
         Args:
@@ -223,11 +266,19 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                 path relative to each side's own sync root — never an
                 absolute path, since the two peers' sync directories
                 generally live at different absolute locations.
+            announced_layout: This device's own layout for the file,
+                when the caller is about to push it (ADR-0034).
+                Announcing lets the peer store the layout and
+                acknowledge it, which is what makes hash-only delta
+                filtering safe when content-defined chunking has
+                shifted every offset behind an edit.
 
         Returns:
             A `ManifestWithVersion` carrying the peer's
-            `ChunkCollection` and its `VersionVector`, or `None` if
-            the peer doesn't have that file.
+            `ChunkCollection` and its `VersionVector`, with
+            ``layout_acknowledged`` set when the peer accepted the
+            announcement, or `None` if the peer doesn't have that
+            file.
 
         Raises:
             NoSessionError: If the peer has no confirmed session.
@@ -238,15 +289,21 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             raise NoSessionError(
                 f"no confirmed session for {peer.device_id!r} — a handshake must complete first"
             )
-        frame = self._channel.seal(
-            session,
-            PacketType.FILE_MANIFEST,
-            {
-                "relative_path": relative_path,
-                **capability_payload(enabled=self._compression_enabled),
-            },
-        )
+        payload: dict[str, Any] = {
+            "relative_path": relative_path,
+            **capability_payload(enabled=self._compression_enabled),
+        }
+        # ADR-0034: announce the layout we are about to push. The
+        # announcement replaces the collection's local source path with
+        # the relative path — the peer has no use for (and must not
+        # learn) this machine's absolute paths.
+        if announced_layout is not None:
+            announcement = collection_to_dict(announced_layout.collection)
+            announcement["source_path"] = relative_path
+            payload["announced_fingerprint"] = announced_layout.fingerprint
+            payload["announced_layout"] = announcement
 
+        frame = self._channel.seal(session, PacketType.FILE_MANIFEST, payload)
         reader, writer = await asyncio.open_connection(
             peer.address.ip_address, session.manifest_port
         )
@@ -261,6 +318,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         response_packet, response_session = self._channel.open(response["envelope"])
         if self._compression_enabled:
             apply_announced_capabilities(response_session, response_packet.payload)
+        layout_acknowledged = bool(response_packet.payload.get("layout_ack", False))
         if not response_packet.payload["found"]:
             # The peer has no committed manifest for this file — but it
             # may be mid-way through assembling one from an interrupted
@@ -280,6 +338,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                     ),
                     version=None,
                     partial=partial,
+                    layout_acknowledged=layout_acknowledged,
                 )
             return None
 
@@ -291,6 +350,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             collection=collection,
             version=version,
             partial=self._partial_from_response(response_packet.payload),
+            layout_acknowledged=layout_acknowledged,
         )
 
     @staticmethod
@@ -494,6 +554,31 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             # yet, though in practice both are written together.
             "version": {"counters": version.counters} if version is not None else None,
         }
+        # ADR-0034: a peer about to push this file announces the chunk
+        # layout it will use. Validating and storing it — and saying so
+        # — is what lets that peer's delta push omit chunks whose
+        # digests this device holds at positions the new layout has
+        # moved. Every failure mode (missing, malformed, oversized,
+        # fingerprint-inconsistent) answers the same way: no
+        # acknowledgement, and the requesting peer falls back to
+        # conservative same-offset filtering.
+        if self._announced_layouts is not None:
+            # A hostile announcement must never break the manifest
+            # exchange the file's legitimate traffic depends on: any
+            # unexpected failure in validation or storage degrades to
+            # "no acknowledgement", and the requesting peer falls back
+            # to conservative filtering.
+            try:
+                layout = self._validated_announcement(request_payload, relative_path)
+                if layout is not None and self._announced_layouts.record(relative_path, layout):
+                    response["layout_ack"] = True
+            except Exception as exc:  # noqa: BLE001 - peer-input guard
+                logger.warning(
+                    "announced_layout_rejected",
+                    relative_path=relative_path,
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                )
         # ADR-0032: describe any partial transfer this device is
         # mid-way through assembling, committed or not — the resume
         # case is precisely a first push that never finished, where
@@ -506,6 +591,64 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                 response["partial_fingerprint"] = inventory.fingerprint
                 response["partial_indices"] = sorted(inventory.indices)
         return response
+
+    def _validated_announcement(
+        self, request_payload: dict[str, Any], relative_path: str
+    ) -> AnnouncedLayout | None:
+        """Parse and bound-check a peer's layout announcement, if one was sent.
+
+        Everything here is peer-supplied and hostile until proven
+        otherwise. The checks mirror what the push receiver will
+        enforce on arrival: entries bounded (count, per-chunk bytes,
+        whole-file bytes), chunks contiguous from offset 0 with
+        ascending indices, every entry carrying a SHA-256 digest, and
+        the declared fingerprint matching the layout it claims to
+        describe — the same binding the arriving push must satisfy
+        before the layout is consulted. Any failure returns ``None``
+        (no acknowledgement, no store write); nothing raises, because
+        a hostile announcement must never break the manifest exchange
+        the file's legitimate traffic depends on.
+        """
+        fingerprint = request_payload.get("announced_fingerprint")
+        announcement = request_payload.get("announced_layout")
+        if not isinstance(fingerprint, str) or not fingerprint or len(fingerprint) > 128:
+            return None
+        if not isinstance(announcement, dict):
+            return None
+        try:
+            collection = collection_from_dict(announcement)
+        except (KeyError, TypeError, ValueError):
+            logger.warning("announced_layout_malformed", relative_path=relative_path)
+            return None
+        if collection.chunk_count > _MAX_ANNOUNCED_CHUNKS:
+            return None
+        if collection.total_size > _MAX_ANNOUNCED_FILE_BYTES:
+            return None
+        expected_offset = 0
+        for index, chunk in enumerate(collection.chunks):
+            chunk_hash = chunk.chunk_hash
+            if (
+                chunk.index != index
+                or chunk.offset != expected_offset
+                or chunk.size <= 0
+                or chunk.size > _MAX_ANNOUNCED_CHUNK_BYTES
+                or chunk_hash is None
+                or chunk_hash.algorithm is not ChunkAlgorithm.SHA256
+                or len(chunk_hash.digest) != 64
+            ):
+                logger.warning(
+                    "announced_layout_invalid_entry",
+                    relative_path=relative_path,
+                    index=index,
+                )
+                return None
+            expected_offset += chunk.size
+        if expected_offset != collection.total_size:
+            return None
+        if collection_fingerprint(collection) != fingerprint:
+            logger.warning("announced_layout_fingerprint_mismatch", relative_path=relative_path)
+            return None
+        return AnnouncedLayout(fingerprint=fingerprint, collection=collection)
 
     async def _build_delete_response(self, request_payload: dict[str, Any]) -> dict[str, Any]:
         """Path-check a peer's delete notification and delegate to the handler (ADR-0028).

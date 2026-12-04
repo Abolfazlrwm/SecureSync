@@ -15,7 +15,7 @@ settings that shaped the last transfer. The
 [demo page](demo.md) shows a full two-device run before you install
 anything.
 
-It is a beta. The core works and is tested hard: 938 tests, 95% line
+It is a beta. The core works and is tested hard: 967 tests, 94% line
 coverage, and end-to-end tests that sync real files between two
 processes over real sockets — one driving the daemon's watcher, one
 driving peer discovery — on every push. That said, it is built for

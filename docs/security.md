@@ -135,6 +135,36 @@ Concretely, and as disclosed in
 `tests/security/test_handshake_replay.py` encodes all three, with the two
 malleability probes as strict expected failures until 1e lands.
 
+### Peer-supplied layout announcements (ADR-0034)
+
+A peer about to push a file announces the chunk layout it will use, over
+the manifest exchange. Like everything else peer-supplied, the
+announcement is hostile until proven otherwise, and the receiver treats
+it accordingly:
+
+- **Bounds mirror the push path.** Entry count is capped at the push
+  receiver's `max_total_chunks` (100,000), per-entry size at
+  `max_chunk_size`, the whole layout at `max_file_size`, and entries
+  must tile the file contiguously from offset 0 with ascending indices.
+- **The fingerprint must describe the layout.** A declared
+  `announced_fingerprint` that doesn't match `collection_fingerprint` of
+  the announced collection is refused — the binding the arriving push's
+  chunks will be checked against is not attacker-chosen.
+- **Digests are mandatory.** Every entry carries a SHA-256 digest; the
+  verification pass at finalize hashes the assembled image against the
+  declared digests, so a layout that doesn't describe the sender's
+  actual bytes produces a refused commit, never a wrong file.
+- **Every failure degrades, never breaks.** A refused announcement is
+  answered without the `layout_ack` key, and the requesting peer falls
+  back to conservative same-offset filtering; an unexpected error during
+  validation or storage is logged and answered the same way. A hostile
+  announcement can cost a peer bandwidth (the fallback re-sends), never
+  correctness or availability of the exchange.
+- **The store is bounded.** Announcements live in a capped, expiring
+  in-memory map (128 entries, 60-second retention, oldest-first
+  eviction) swept on the same cadence as partial transfers; announcement
+  spam cannot accumulate.
+
 ## Explicitly out of scope (for now)
 
 - Protection against a fully compromised endpoint (malware with local

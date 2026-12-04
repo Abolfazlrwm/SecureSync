@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from securesync.domain.chunk import Chunk, ChunkAlgorithm, ChunkHash, ChunkMetadata
+from securesync.domain.reconstruction import ByteMove
 from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
+from securesync.shared.exceptions import ChunkEngineError
 
 
 def _chunk(index: int, offset: int, data: bytes, digest: str) -> Chunk:
@@ -116,3 +120,101 @@ class TestPartialLifecycle:
 
         assert partial.name.startswith(".")
         assert partial.suffix == ".part"
+
+
+class TestAssembleImage:
+    """Building the declared layout image from mixed sources (ADR-0034).
+
+    A layout-aware delta transfer splits the evidence: arriving chunks
+    sit in an unseeded scratch at the sender's offsets, held content in
+    a read-only source at its baseline offsets. The assembled image must
+    place every declared range exactly, and every out-of-bounds or
+    short-source case must fail loudly with no image left behind.
+    """
+
+    def _write(self, tmp_path: Path, name: str, content: bytes) -> Path:
+        path = tmp_path / name
+        path.write_bytes(content)
+        return path
+
+    def test_moves_from_two_sources_build_the_declared_image(self, tmp_path: Path) -> None:
+        reconstructor = LocalFileReconstructor()
+        scratch = self._write(tmp_path, ".x.part", b"NEWNEW")  # arrived chunks
+        held = self._write(tmp_path, "x.bin", b"held1held2XX")  # read-only baseline
+        moves = [
+            # arriving chunk at the sender's offset 0 -> image offset 0
+            ByteMove(source_index=0, source_offset=0, destination_offset=0, size=6),
+            # baseline chunk (held at 5) belongs at image offset 6
+            ByteMove(source_index=1, source_offset=5, destination_offset=6, size=5),
+            # another baseline chunk (held at 0) placed after an insertion
+            ByteMove(source_index=1, source_offset=0, destination_offset=11, size=5),
+        ]
+
+        image = reconstructor.assemble_image([scratch, held], moves, total_size=16)
+
+        assert image.read_bytes() == b"NEWNEWheld2held1"
+        # Sources are read-only and the scratch is left for the caller
+        # to abort.
+        assert held.read_bytes() == b"held1held2XX"
+        assert scratch.exists()
+
+    def test_unreferenced_source_is_never_touched(self, tmp_path: Path) -> None:
+        """A source no move names must not be opened or required to exist."""
+        reconstructor = LocalFileReconstructor()
+        scratch = self._write(tmp_path, ".x.part", b"ONLY")
+        missing = tmp_path / "nonexistent.bin"
+        moves = [ByteMove(source_index=0, source_offset=0, destination_offset=0, size=4)]
+
+        image = reconstructor.assemble_image([scratch, missing], moves, total_size=4)
+
+        assert image.read_bytes() == b"ONLY"
+
+    def test_image_is_exactly_total_size(self, tmp_path: Path) -> None:
+        """Regions no move covers are zeroes, and the size is exact."""
+        reconstructor = LocalFileReconstructor()
+        scratch = self._write(tmp_path, ".x.part", b"AB")
+        moves = [ByteMove(source_index=0, source_offset=0, destination_offset=2, size=2)]
+
+        image = reconstructor.assemble_image([scratch], moves, total_size=5)
+
+        assert image.read_bytes() == b"\x00\x00AB\x00"
+
+    def test_move_reading_past_a_source_fails_and_cleans_up(self, tmp_path: Path) -> None:
+        reconstructor = LocalFileReconstructor()
+        scratch = self._write(tmp_path, ".x.part", b"short")
+        moves = [ByteMove(source_index=0, source_offset=0, destination_offset=0, size=64)]
+
+        with pytest.raises(ChunkEngineError):
+            reconstructor.assemble_image([scratch], moves, total_size=64)
+
+        assert not list(tmp_path.glob("*.img")), "a failed assembly must leave no image"
+
+    def test_move_writing_past_total_size_fails_and_cleans_up(self, tmp_path: Path) -> None:
+        reconstructor = LocalFileReconstructor()
+        scratch = self._write(tmp_path, ".x.part", b"chunks")
+        moves = [ByteMove(source_index=0, source_offset=0, destination_offset=4, size=6)]
+
+        with pytest.raises(ChunkEngineError):
+            reconstructor.assemble_image([scratch], moves, total_size=4)
+
+        assert not list(tmp_path.glob("*.img"))
+
+    def test_unknown_source_index_fails_and_cleans_up(self, tmp_path: Path) -> None:
+        reconstructor = LocalFileReconstructor()
+        scratch = self._write(tmp_path, ".x.part", b"data")
+        moves = [ByteMove(source_index=7, source_offset=0, destination_offset=0, size=4)]
+
+        with pytest.raises(ChunkEngineError):
+            reconstructor.assemble_image([scratch], moves, total_size=4)
+
+        assert not list(tmp_path.glob("*.img"))
+
+    def test_begin_partial_unseeded_starts_empty(self, tmp_path: Path) -> None:
+        """`seed=False` exists for layout assemblies: no copy, empty scratch."""
+        reconstructor = LocalFileReconstructor()
+        destination = self._write(tmp_path, "out.bin", b"OLD CONTENT")
+
+        partial = reconstructor.begin_partial(destination, seed=False)
+
+        assert partial.stat().st_size == 0
+        reconstructor.abort_partial(partial)

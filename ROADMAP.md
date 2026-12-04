@@ -70,16 +70,30 @@
   usage, and the network settings that shaped the last transfer. Live
   per-peer session state stays in the daemon process and is logged
   there, not guessed at from the CLI.
+- **Resumable transfers** (ADR-0032) - an interrupted push — dropped
+  connection, daemon restart, peer reboot — no longer restarts from
+  zero. The sender declares a deterministic manifest fingerprint and a
+  per-attempt push id on every chunk; the receiver parks the partial
+  assembly (bytes + bookkeeping) in a persisted registry, resumes on a
+  fingerprint match (duplicate chunks acknowledged without being
+  rewritten), and reports the parked indices back through the manifest
+  exchange so the retry carries only the missing chunks. A retry after
+  a drop at 75% of a 48 MiB file re-sends 12 MiB instead of 48 MiB
+  (measured in `benchmarks/bench_resume.py`, not asserted); a
+  finalize-time destination guard refuses to commit over a file that
+  changed mid-transfer. `storage.resume_retention_days` (default 7,
+  0 = off) bounds parked state; `securesync status` shows it.
 - **Verification** - two end-to-end tests over real TCP (one driven by
   peer discovery, one by the filesystem watcher — the latter now also
   proves a deletion propagating to the peer), plus property-based
   tests for the decoders and chunking, and security tests for path
-  traversal, replay, and handshake impersonation. 881 tests, 95%
+  traversal, replay, and handshake impersonation. 911 tests, 95%
   coverage.
 
 ## Next up
 
-- Resumable transfers for large files and flaky links.
+- Nothing pinned. The strongest candidates live in "Out of scope for
+  now" below; promoting one is a decision, not a default.
 
 ## Out of scope for now
 

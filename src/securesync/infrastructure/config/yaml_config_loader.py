@@ -37,6 +37,7 @@ class YamlConfigLoader:
             watch_enabled=storage_data.get("watch_enabled", True),
             tombstone_reconcile_interval_s=storage_data.get("tombstone_reconcile_interval_s", 3600),
             tombstone_retention_days=storage_data.get("tombstone_retention_days", 30),
+            resume_retention_days=int(storage_data.get("resume_retention_days", 7)),
         )
 
         network = NetworkConfig(

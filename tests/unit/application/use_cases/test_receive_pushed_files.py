@@ -24,8 +24,9 @@ from securesync.application.use_cases.receive_pushed_files import (
 from securesync.domain.chunk import Chunk, ChunkAlgorithm, ChunkHash, ChunkMetadata
 from securesync.domain.conflict import VersionVector
 from securesync.domain.metadata import FileMetadata
-from securesync.domain.transfer import IncomingPush
+from securesync.domain.transfer import IncomingPush, ParkedPartial
 from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
+from securesync.infrastructure.chunking.partial_transfer_registry import PartialTransferRegistry
 from securesync.infrastructure.chunking.sha256_hash_provider import SHA256HashProvider
 from tests.doubles import FakeMetadataRepository, FakeTransferTransport
 
@@ -70,12 +71,16 @@ def _push(
     *,
     total_chunks: int,
     version_vector: VersionVector | None = None,
+    fingerprint: str | None = None,
+    push_id: str | None = None,
 ) -> IncomingPush:
     return IncomingPush(
         relative_path=relative_path,
         total_chunks=total_chunks,
         chunk=chunk,
         version_vector=version_vector,
+        manifest_fingerprint=fingerprint,
+        push_id=push_id,
     )
 
 
@@ -84,6 +89,7 @@ def _receiver(
     transport: FakeTransferTransport,
     *,
     limits: PushLimits | None = None,
+    partial_registry: PartialTransferRegistry | None = None,
 ) -> tuple[ReceivePushedFilesUseCase, FakeMetadataRepository]:
     metadata = FakeMetadataRepository()
     use_case = ReceivePushedFilesUseCase(
@@ -94,6 +100,7 @@ def _receiver(
         own_device_id=_DEVICE_ID,
         hasher=SHA256HashProvider(),
         limits=limits,
+        partial_registry=partial_registry,
     )
     return use_case, metadata
 
@@ -359,3 +366,364 @@ class TestTombstoneGuard:
         assert (sync_root / "gone.txt").read_bytes() == b"recreated after the delete"
         saved = metadata.saved[-1]
         assert saved.is_deleted is False, "the tombstone is overridden by newer content"
+
+
+class TestResumableTransfers:
+    """Parked partials survive interruptions and resume cleanly (ADR-0032)."""
+
+    _FP = "aa" * 32
+
+    def _registry(self, tmp_path: Path) -> PartialTransferRegistry:
+        return PartialTransferRegistry(tmp_path / "storage" / "partial_transfers.json")
+
+    async def test_interrupted_transfer_resumes_after_a_restart(self, tmp_path: Path) -> None:
+        """The core promise: a restart loses no received bytes.
+
+        Run one receiver, feed it a partial push, cancel it (the
+        shutdown path), then run a *fresh* receiver on the same sync
+        root and registry and finish the push. The file must complete
+        from the union of the two attempts.
+        """
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        registry = self._registry(tmp_path)
+
+        first = _OpenEndedTransport()
+        receiver_a, _ = _receiver(sync_root, first, partial_registry=registry)
+        task = asyncio.create_task(receiver_a.run_forever())
+        await first.queue.put(
+            _push(
+                "big.bin",
+                _chunk(b"AAAA", index=0, offset=0),
+                total_chunks=2,
+                fingerprint=self._FP,
+                push_id="attempt-1",
+            )
+        )
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if _partials(sync_root):
+                break
+        assert _partials(sync_root), "expected a parked partial before cancelling"
+
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        # Shutdown parked the assembly: bytes and bookkeeping stay.
+        assert len(_partials(sync_root)) == 1
+
+        second = FakeTransferTransport()
+        second.pushes.append(
+            _push(
+                "big.bin",
+                _chunk(b"BBBB", index=1, offset=4),
+                # A sender that filtered against the parked inventory
+                # declares only what it is actually sending.
+                total_chunks=1,
+                fingerprint=self._FP,
+                push_id="attempt-2",
+            )
+        )
+        receiver_b, metadata = _receiver(sync_root, second, partial_registry=registry)
+        await receiver_b.run_forever()
+
+        assert (sync_root / "big.bin").read_bytes() == b"AAAABBBB"
+        assert [m.file_path for m in metadata.saved] == ["big.bin"]
+        assert registry.get("big.bin") is None, "finalize clears the parked record"
+        assert _partials(sync_root) == []
+
+    async def test_duplicate_chunk_after_resume_is_not_rewritten(self, tmp_path: Path) -> None:
+        """A retry that re-sends held chunks must not rewrite their bytes."""
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        registry = self._registry(tmp_path)
+        transport = _OpenEndedTransport()
+        use_case, _ = _receiver(sync_root, transport, partial_registry=registry)
+        task = asyncio.create_task(use_case.run_forever())
+        await transport.queue.put(
+            _push(
+                "file.bin",
+                _chunk(b"AAAA", index=0, offset=0),
+                total_chunks=3,
+                fingerprint=self._FP,
+                push_id="attempt-1",
+            )
+        )
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if _partials(sync_root):
+                break
+        partial = _partials(sync_root)[0]
+        partial_mtime = partial.stat().st_mtime_ns
+
+        # Same index, same declared fingerprint — the receiver skips it.
+        await transport.queue.put(
+            _push(
+                "file.bin",
+                _chunk(b"AAAA", index=0, offset=0),
+                total_chunks=3,
+                fingerprint=self._FP,
+                push_id="attempt-1",
+            )
+        )
+        await asyncio.sleep(0.05)
+
+        assert partial.stat().st_mtime_ns == partial_mtime, "duplicate was rewritten"
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def test_changed_fingerprint_discards_the_stale_partial(self, tmp_path: Path) -> None:
+        """A different layout is a different file — never mixed into one."""
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        registry = self._registry(tmp_path)
+        transport = _OpenEndedTransport()
+        use_case, _ = _receiver(sync_root, transport, partial_registry=registry)
+        task = asyncio.create_task(use_case.run_forever())
+        await transport.queue.put(
+            _push(
+                "file.bin",
+                _chunk(b"AAAA", index=0, offset=0),
+                total_chunks=4,
+                fingerprint=self._FP,
+                push_id="attempt-1",
+            )
+        )
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if _partials(sync_root):
+                break
+        stale_partials = set(_partials(sync_root))
+
+        # The sender changed the file between attempts: a new fingerprint.
+        await transport.queue.put(
+            _push(
+                "file.bin",
+                _chunk(b"BBBBBBBB", index=0, offset=0),
+                total_chunks=2,
+                fingerprint="bb" * 32,
+                push_id="attempt-2",
+            )
+        )
+        await transport.queue.put(
+            _push(
+                "file.bin",
+                _chunk(b"CCCC", index=1, offset=8),
+                total_chunks=2,
+                fingerprint="bb" * 32,
+                push_id="attempt-2",
+            )
+        )
+        await asyncio.sleep(0.1)
+
+        assert (sync_root / "file.bin").read_bytes() == b"BBBBBBBBCCCC"
+        assert not stale_partials.intersection(set(_partials(sync_root)))
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def test_legacy_push_resets_a_resumable_pending(self, tmp_path: Path) -> None:
+        """Mode purity: a push without resume keys starts a fresh assembly."""
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        registry = self._registry(tmp_path)
+        transport = _OpenEndedTransport()
+        use_case, _ = _receiver(sync_root, transport, partial_registry=registry)
+        task = asyncio.create_task(use_case.run_forever())
+        await transport.queue.put(
+            _push(
+                "file.bin",
+                _chunk(b"AAAA", index=0, offset=0),
+                total_chunks=3,
+                fingerprint=self._FP,
+                push_id="attempt-1",
+            )
+        )
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if _partials(sync_root):
+                break
+        first_partial = set(_partials(sync_root))
+
+        # A peer without resumable support pushes the same path.
+        await transport.queue.put(
+            _push("file.bin", _chunk(b"BB", index=0, offset=0), total_chunks=1)
+        )
+        await asyncio.sleep(0.1)
+
+        assert (sync_root / "file.bin").read_bytes() == b"BB"
+        assert not first_partial.intersection(set(_partials(sync_root)))
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def test_filtered_retry_finalizes_on_its_own_total(self, tmp_path: Path) -> None:
+        """A retry that sends only the missing chunk still completes the file.
+
+        Attempt 1 declared 3 chunks and delivered 2; attempt 2 declares
+        just the missing one (a sender filtering against the parked
+        inventory). Finalizing on the *union* would wait forever;
+        finalizing on per-attempt arrivals completes here.
+        """
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        registry = self._registry(tmp_path)
+
+        # Attempt 1: chunks 0 and 1 of 3 arrive; the connection dies.
+        parked_pushes = _OpenEndedTransport()
+        receiver_a, _ = _receiver(sync_root, parked_pushes, partial_registry=registry)
+        task_a = asyncio.create_task(receiver_a.run_forever())
+        await parked_pushes.queue.put(
+            _push(
+                "resume.bin",
+                _chunk(b"AAAA", index=0, offset=0),
+                total_chunks=3,
+                fingerprint=self._FP,
+                push_id="attempt-1",
+            )
+        )
+        await parked_pushes.queue.put(
+            _push(
+                "resume.bin",
+                _chunk(b"BBBB", index=1, offset=4),
+                total_chunks=3,
+                fingerprint=self._FP,
+                push_id="attempt-1",
+            )
+        )
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if registry.get("resume.bin") is not None:
+                break
+        assert registry.get("resume.bin") is not None
+        task_a.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task_a
+
+        # Attempt 2: only the missing chunk, declared as 1 of 1.
+        retry = FakeTransferTransport()
+        retry.pushes.append(
+            _push(
+                "resume.bin",
+                _chunk(b"CCCC", index=2, offset=8),
+                total_chunks=1,
+                fingerprint=self._FP,
+                push_id="attempt-2",
+            )
+        )
+        receiver_b, metadata = _receiver(sync_root, retry, partial_registry=registry)
+        await receiver_b.run_forever()
+
+        assert (sync_root / "resume.bin").read_bytes() == b"AAAABBBBCCCC"
+        assert [m.file_path for m in metadata.saved] == ["resume.bin"]
+
+    async def test_destination_changed_mid_transfer_refuses_the_commit(
+        self, tmp_path: Path
+    ) -> None:
+        """A pull or local edit landing mid-push must not be clobbered."""
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        destination = sync_root / "guarded.txt"
+        destination.write_bytes(b"OLD")
+        registry = self._registry(tmp_path)
+        transport = _OpenEndedTransport()
+        use_case, metadata = _receiver(sync_root, transport, partial_registry=registry)
+        task = asyncio.create_task(use_case.run_forever())
+
+        # Chunk one seeds the partial from the destination as it is now.
+        await transport.queue.put(
+            _push(
+                "guarded.txt",
+                _chunk(b"NEW!", index=0, offset=0),
+                total_chunks=2,
+                fingerprint=self._FP,
+                push_id="attempt-1",
+            )
+        )
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if _partials(sync_root):
+                break
+        assert _partials(sync_root)
+
+        # A concurrent writer (a pull, a local edit) touches the
+        # destination while the transfer is in flight.
+        destination.write_bytes(b"USER EDIT")
+
+        # Chunk two completes the declared set — the guard refuses it.
+        await transport.queue.put(
+            _push(
+                "guarded.txt",
+                _chunk(b"ER", index=1, offset=4),
+                total_chunks=2,
+                fingerprint=self._FP,
+                push_id="attempt-1",
+            )
+        )
+        await asyncio.sleep(0.1)
+
+        assert destination.read_bytes() == b"USER EDIT", "the commit was not refused"
+        assert metadata.saved == []
+        assert registry.get("guarded.txt") is None, "refusal clears the parked record"
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def test_restored_record_with_missing_partial_is_discarded(self, tmp_path: Path) -> None:
+        """A partial file that vanished is not resumed from nothing."""
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        registry = self._registry(tmp_path)
+        # A record whose partial file does not exist on disk.
+        registry.record(
+            ParkedPartial(
+                relative_path="ghost.bin",
+                fingerprint=self._FP,
+                partial_path=str(sync_root / ".ghost.bin.nope.part"),
+                partial_size=4096,
+                indices=(0,),
+                version_counters=None,
+                dest_mtime_ns=None,
+                dest_size=None,
+                updated_at=0.0,
+            )
+        )
+        transport = FakeTransferTransport()
+        transport.pushes.append(
+            _push(
+                "ghost.bin",
+                _chunk(b"AAAA", index=0, offset=0),
+                total_chunks=2,
+                fingerprint=self._FP,
+                push_id="attempt-2",
+            )
+        )
+        use_case, metadata = _receiver(sync_root, transport, partial_registry=registry)
+
+        await use_case.run_forever()
+
+        # The stale record was dropped and the fresh push started
+        # clean; one chunk of two parks a *new* record holding the
+        # fresh chunk only (size 4, not the ghost's 4096).
+        assert not (sync_root / "ghost.bin").exists()
+        assert metadata.saved == []
+        parked = registry.get("ghost.bin")
+        assert parked is not None
+        assert parked.indices == (0,)
+        assert parked.partial_size == 4
+
+    async def test_resumable_pending_is_not_swept_by_the_idle_timeout(self, tmp_path: Path) -> None:
+        """Idleness parks a fingerprinted transfer; only legacy ones time out."""
+        sync_root = tmp_path / "sync"
+        sync_root.mkdir()
+        partial = LocalFileReconstructor().begin_partial(sync_root / "parked.bin")
+        use_case, _ = _receiver(sync_root, FakeTransferTransport())
+        parked = _PendingFile(partial=partial, received_indices={0}, fingerprint=self._FP)
+        parked.last_activity = time.monotonic() - 3600.0
+        use_case._pending["parked.bin"] = parked
+
+        use_case._abort_expired_partials()
+
+        assert partial.exists(), "the parked partial was discarded on idleness"
+        assert "parked.bin" in use_case._pending

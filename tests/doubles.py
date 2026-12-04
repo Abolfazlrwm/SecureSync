@@ -39,6 +39,7 @@ from securesync.domain.manifest_exchange import (
     DeleteAcknowledgement,
     ManifestExchangeTransport,
     ManifestWithVersion,
+    PartialInventory,
 )
 from securesync.domain.metadata import (
     FileMetadata,
@@ -448,6 +449,8 @@ class FakeManifestExchangeTransport(ManifestExchangeTransport):
         """Initialize with empty manifest and chunk maps."""
         self.manifests: dict[tuple[str, str], ChunkCollection] = {}
         self.versions: dict[tuple[str, str], VersionVector] = {}
+        #: ADR-0032: parked partials a peer reports alongside a manifest.
+        self.partials: dict[tuple[str, str], PartialInventory] = {}
         self.chunks: dict[tuple[str, str], list[Chunk]] = {}
         self.delete_calls: list[tuple[str, str, VersionVector]] = []
         self.delete_acks: dict[str, tuple[bool, str]] = {}
@@ -455,10 +458,19 @@ class FakeManifestExchangeTransport(ManifestExchangeTransport):
     async def request_manifest(self, peer: Peer, relative_path: str) -> ManifestWithVersion | None:
         """Return the seeded manifest for ``(peer.device_id, relative_path)``, if any."""
         collection = self.manifests.get((peer.device_id, relative_path))
-        if collection is None:
+        partial = self.partials.get((peer.device_id, relative_path))
+        if collection is None and partial is None:
             return None
         version = self.versions.get((peer.device_id, relative_path))
-        return ManifestWithVersion(collection=collection, version=version)
+        # A partial without a committed manifest is the interrupted
+        # first push: the peer has no manifest yet but holds parked
+        # progress (ADR-0032). Synthesize the empty collection the real
+        # transport serves in that case.
+        if collection is None:
+            collection = ChunkCollection(
+                source_path=Path(relative_path), chunk_size=1, total_size=0, chunks=()
+            )
+        return ManifestWithVersion(collection=collection, version=version, partial=partial)
 
     async def notify_delete(
         self, peer: Peer, relative_path: str, tombstone_vector: VersionVector
@@ -494,6 +506,9 @@ class FakeTransferTransport(TransferTransport):
     def __init__(self) -> None:
         """Initialize with no recorded sends and an empty inbox."""
         self.sent: list[tuple[str, Chunk, str, int]] = []
+        #: ADR-0032 resume keys of the most recent send, so tests can
+        #: assert a resumable push declares its fingerprint and attempt.
+        self.last_resume_keys: dict[str, str | None] = {}
         self.inbox: dict[str, list[Chunk]] = {}
         self.pushes: list[IncomingPush] = []
 
@@ -505,9 +520,15 @@ class FakeTransferTransport(TransferTransport):
         relative_path: str,
         total_chunks: int,
         version_vector: VersionVector | None = None,
+        manifest_fingerprint: str | None = None,
+        push_id: str | None = None,
     ) -> None:
         """Record the send for later assertions."""
         self.sent.append((peer.device_id, chunk, relative_path, total_chunks))
+        self.last_resume_keys = {
+            "manifest_fingerprint": manifest_fingerprint,
+            "push_id": push_id,
+        }
 
     async def request_chunks(self, peer: Peer, chunk_hashes: list[str]) -> AsyncIterator[Chunk]:
         """Yield chunks from ``inbox[peer.device_id]`` matching ``chunk_hashes``."""

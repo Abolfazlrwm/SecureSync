@@ -42,7 +42,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 import structlog
 
@@ -52,9 +52,14 @@ from securesync.domain.chunking import ChunkHasher, ChunkRepository
 from securesync.domain.conflict import VersionVector
 from securesync.domain.metadata import FileMetadata, MetadataRepository
 from securesync.domain.reconstruction import FileReconstructor
-from securesync.domain.transfer import IncomingPush, TransferTransport
+from securesync.domain.transfer import IncomingPush, ParkedPartial, TransferTransport
 from securesync.shared.exceptions import ChunkEngineError, SecureSyncError
 from securesync.shared.safe_path import UnsafePathError, resolve_within
+
+if TYPE_CHECKING:
+    from securesync.infrastructure.chunking.partial_transfer_registry import (
+        PartialTransferRegistry,
+    )
 
 logger = structlog.get_logger(__name__)
 
@@ -117,12 +122,33 @@ class _PendingFile:
         version_vector: Merged sender version vectors, if any arrived.
         last_activity: ``time.monotonic()`` of the last accepted chunk,
             used to expire abandoned transfers.
+        fingerprint: The manifest fingerprint the push declared
+            (ADR-0032), or ``None`` for a legacy push. Populated only
+            for resumable assemblies — everything else in the resume
+            group below is meaningless without it.
+        attempt_id: The ``push_id`` of the attempt currently being
+            counted, or ``None`` between attempts (fresh or restored).
+        attempt_arrivals: Chunks arrived within the current attempt,
+            duplicates included. Finalization counts arrivals per
+            attempt so a retry that sends a filtered subset finalizes
+            on its own declaration, not on the union of everything
+            ever received.
+        dest_mtime_ns: The destination's ``st_mtime_ns`` when the
+            partial was seeded, or ``None`` if it didn't exist — the
+            finalize-time guard's baseline.
+        dest_size: The destination's size when the partial was seeded;
+            only meaningful alongside ``dest_mtime_ns``.
     """
 
     partial: Path
     received_indices: set[int] = field(default_factory=set)
     version_vector: VersionVector | None = None
     last_activity: float = field(default_factory=time.monotonic)
+    fingerprint: str | None = None
+    attempt_id: str | None = None
+    attempt_arrivals: int = 0
+    dest_mtime_ns: int | None = None
+    dest_size: int | None = None
 
 
 class ReceivePushedFilesUseCase:
@@ -148,6 +174,7 @@ class ReceivePushedFilesUseCase:
         chunk_repository: ChunkRepository | None = None,
         manifest_builder: ManifestBuilder | None = None,
         received_files: RecentlyReceivedFiles | None = None,
+        partial_registry: PartialTransferRegistry | None = None,
     ) -> None:
         """Initialize the use case.
 
@@ -183,6 +210,16 @@ class ReceivePushedFilesUseCase:
                 own echo apart from a user's edit (see
                 ``application/received_file_registry``). Optional only
                 for deployments that run no watcher.
+            partial_registry: Optional persistence for parked partial
+                transfers (ADR-0032). When set, pushes that carry a
+                manifest fingerprint and push id resume a previously
+                interrupted assembly instead of starting over —
+                duplicate chunks are acknowledged without being
+                rewritten, progress survives timeouts and daemon
+                restarts, and the manifest exchange can report the
+                parked progress to the file's sender so it re-sends
+                only the missing chunks. ``None`` restores the exact
+                pre-0032 behaviour for every push.
         """
         self._transport = transport
         self._sync_root = sync_root
@@ -194,6 +231,7 @@ class ReceivePushedFilesUseCase:
         self._chunk_repository = chunk_repository
         self._manifest_builder = manifest_builder
         self._received_files = received_files
+        self._registry = partial_registry
         self._pending: dict[str, _PendingFile] = {}
 
     async def run_forever(self) -> None:
@@ -211,8 +249,13 @@ class ReceivePushedFilesUseCase:
 
         On cancellation, every partially assembled file is discarded:
         nothing half-written is left behind for the next run to
-        mistake for real content.
+        mistake for real content. The one exception is resumable
+        assemblies (ADR-0032): a fingerprinted partial is *parked* —
+        its bytes and bookkeeping stay on disk, and the next run
+        restores them so the sender's next attempt continues instead
+        of restarting.
         """
+        self._restore_parked()
         sweeper = asyncio.create_task(self._sweep_expired_partials())
         try:
             async for incoming in self._transport.receive_pushes():
@@ -255,7 +298,19 @@ class ReceivePushedFilesUseCase:
         destination = resolve_within(self._sync_root, incoming.relative_path)
         self._validate(incoming)
 
+        resumable = self._is_resumable(incoming)
         pending = self._pending.get(incoming.relative_path)
+
+        # A pending assembly belongs to exactly one mode — fingerprinted
+        # (resumable) or legacy. An arriving push of the other mode, or
+        # a fingerprinted push describing a different layout of the
+        # file (the sender changed it between attempts), resets the
+        # assembly: neither mode's completeness rule is safe against a
+        # bookkeeping structure the other mode built.
+        if pending is not None and not self._belongs_to(pending, incoming, resumable):
+            self._discard_partial(incoming.relative_path, pending)
+            pending = None
+
         if pending is None:
             if len(self._pending) >= self._limits.max_pending_files:
                 raise PushRejectedError(
@@ -268,12 +323,37 @@ class ReceivePushedFilesUseCase:
             # suppression must already be in place by then.
             if self._received_files is not None:
                 self._received_files.record(incoming.relative_path)
-            pending = _PendingFile(partial=self._file_reconstructor.begin_partial(destination))
+            pending = self._begin_assembly(incoming, destination, resumable)
             self._pending[incoming.relative_path] = pending
 
         pending.last_activity = time.monotonic()
-        self._file_reconstructor.write_chunk_at_offset(pending.partial, incoming.chunk)
-        pending.received_indices.add(incoming.chunk.metadata.index)
+        if resumable:
+            # ADR-0032: count arrivals within the current attempt. A new
+            # push_id (or the first chunk after a restore) starts a
+            # fresh count; the attempt's declared total is what the
+            # completion check below compares against, so a retry that
+            # re-sends a filtered subset completes on its own terms.
+            if pending.attempt_id != incoming.push_id:
+                pending.attempt_id = incoming.push_id
+                pending.attempt_arrivals = 0
+            pending.attempt_arrivals += 1
+            if incoming.chunk.metadata.index in pending.received_indices:
+                # Already hold these bytes from an earlier attempt —
+                # acknowledge without rewriting. This is what makes a
+                # retry cheap on the receiver's disk, and it is safe
+                # under a matching fingerprint: the layout is fixed,
+                # so the same index means the same content digest,
+                # which was verified when first written.
+                logger.debug(
+                    "push_chunk_duplicate_skipped",
+                    relative_path=incoming.relative_path,
+                    index=incoming.chunk.metadata.index,
+                )
+            else:
+                self._write(pending, incoming)
+            self._persist_partial(incoming.relative_path, pending)
+        else:
+            self._write(pending, incoming)
         if incoming.version_vector is not None:
             pending.version_vector = (
                 incoming.version_vector
@@ -287,8 +367,76 @@ class ReceivePushedFilesUseCase:
             progress=f"{len(pending.received_indices)}/{incoming.total_chunks}",
         )
 
-        if len(pending.received_indices) >= incoming.total_chunks:
+        if self._attempt_complete(pending, incoming, resumable):
             await self._finalize(incoming.relative_path, destination, pending)
+
+    def _is_resumable(self, incoming: IncomingPush) -> bool:
+        """Whether this push participates in resumable transfers (ADR-0032).
+
+        Requires a manifest fingerprint *and* a push id (the receiver
+        reasons about attempts, so one without the other is not enough
+        to resume safely), and the receiver itself must have a
+        registry wired.
+        """
+        return (
+            incoming.manifest_fingerprint is not None
+            and incoming.push_id is not None
+            and self._registry is not None
+        )
+
+    def _belongs_to(self, pending: _PendingFile, incoming: IncomingPush, resumable: bool) -> bool:
+        """Whether `pending` may accept `incoming` without being reset.
+
+        True only when both sides are in the same mode and — for
+        fingerprinted pushes — the arriving fingerprint matches the
+        one the assembly was started (or last resumed) under.
+        """
+        if resumable:
+            return (
+                pending.fingerprint is not None
+                and pending.fingerprint == incoming.manifest_fingerprint
+            )
+        return pending.fingerprint is None
+
+    def _begin_assembly(
+        self, incoming: IncomingPush, destination: Path, resumable: bool
+    ) -> _PendingFile:
+        """Start a new partial assembly, resumable or legacy."""
+        if not resumable:
+            return _PendingFile(partial=self._file_reconstructor.begin_partial(destination))
+        # Capture the destination's stat fingerprint before the seed
+        # copy: the finalize-time guard compares against this, refusing
+        # a commit if a concurrent pull or local edit landed on the
+        # destination while the transfer was in flight (ADR-0032).
+        dest_stat = _stat_fingerprint(destination)
+        pending = _PendingFile(
+            partial=self._file_reconstructor.begin_partial(destination),
+            fingerprint=incoming.manifest_fingerprint,
+            dest_mtime_ns=dest_stat[0] if dest_stat else None,
+            dest_size=dest_stat[1] if dest_stat else None,
+        )
+        self._persist_partial(incoming.relative_path, pending)
+        return pending
+
+    def _write(self, pending: _PendingFile, incoming: IncomingPush) -> None:
+        """Write one verified chunk into the assembly's partial file."""
+        self._file_reconstructor.write_chunk_at_offset(pending.partial, incoming.chunk)
+        pending.received_indices.add(incoming.chunk.metadata.index)
+
+    @staticmethod
+    def _attempt_complete(pending: _PendingFile, incoming: IncomingPush, resumable: bool) -> bool:
+        """Whether the assembling file is complete.
+
+        Legacy pushes finalize on the union of received indices versus
+        the declared total (the pre-0032 rule). Resumable pushes
+        finalize on the *current attempt's* arrivals versus its total —
+        the union is necessarily covered when the attempt is, and an
+        attempt whose chunks were filtered against a parked partial
+        would otherwise never reach a union-sized total.
+        """
+        if resumable:
+            return pending.attempt_arrivals >= incoming.total_chunks
+        return len(pending.received_indices) >= incoming.total_chunks
 
     def _validate(self, incoming: IncomingPush) -> None:
         """Reject a push that is out of bounds or whose bytes don't match its digest.
@@ -352,8 +500,7 @@ class ReceivePushedFilesUseCase:
             and existing.is_deleted
             and not self._beats_tombstone(pending.version_vector, existing.version_vector)
         ):
-            self._file_reconstructor.abort_partial(pending.partial)
-            self._pending.pop(relative_path, None)
+            self._discard_partial(relative_path, pending)
             logger.warning(
                 "push_refused_tombstoned_file",
                 relative_path=relative_path,
@@ -364,8 +511,26 @@ class ReceivePushedFilesUseCase:
             )
             return
 
+        if pending.fingerprint is not None and not self._destination_unchanged(
+            pending, destination
+        ):
+            # The destination changed since this partial was seeded — a
+            # concurrent pull or a local edit landed while the push was
+            # in flight. Committing would interleave the two versions'
+            # bytes, so refuse; the sync loop reconciles on its next
+            # pass, against whichever version is now current.
+            self._discard_partial(relative_path, pending)
+            logger.warning(
+                "push_refused_destination_changed",
+                relative_path=relative_path,
+                seed_mtime_ns=pending.dest_mtime_ns,
+            )
+            return
+
         self._file_reconstructor.commit_partial(destination, pending.partial)
         self._pending.pop(relative_path, None)
+        if self._registry is not None and pending.fingerprint is not None:
+            self._registry.clear(relative_path)
 
         version = pending.version_vector
         if version is None:
@@ -426,18 +591,26 @@ class ReceivePushedFilesUseCase:
         return tombstone <= incoming and incoming != tombstone
 
     async def _sweep_expired_partials(self) -> None:
-        """Periodically discard partial files whose transfer has stalled."""
+        """Periodically discard stalled legacy assemblies and expired parked ones."""
         while True:
             await asyncio.sleep(self._limits.sweep_interval_seconds)
             self._abort_expired_partials()
 
     def _abort_expired_partials(self) -> None:
-        """Discard every partial file that has seen no progress within the timeout."""
+        """Discard legacy assemblies that stalled within the timeout.
+
+        Only legacy assemblies age out here: a resumable (fingerprinted)
+        assembly is persisted on every accepted chunk, so idleness costs
+        nothing — its progress stays parked for the sender's next
+        attempt, within the registry's own, much longer retention
+        window.
+        """
         now = time.monotonic()
         expired = [
             relative_path
             for relative_path, pending in self._pending.items()
-            if now - pending.last_activity > self._limits.partial_timeout_seconds
+            if pending.fingerprint is None
+            and now - pending.last_activity > self._limits.partial_timeout_seconds
         ]
         for relative_path in expired:
             pending = self._pending.pop(relative_path)
@@ -447,14 +620,167 @@ class ReceivePushedFilesUseCase:
                 relative_path=relative_path,
                 chunks_received=len(pending.received_indices),
             )
+        if self._registry is not None:
+            for parked in self._registry.expired():
+                stale = self._pending.pop(parked.relative_path, None)
+                if stale is not None:
+                    self._file_reconstructor.abort_partial(stale.partial)
+                else:
+                    with contextlib.suppress(OSError):
+                        Path(parked.partial_path).unlink(missing_ok=True)
+                self._registry.clear(parked.relative_path)
+                logger.warning(
+                    "partial_transfer_expired",
+                    relative_path=parked.relative_path,
+                    chunks_received=len(parked.indices),
+                )
 
     def _abort_all_partials(self) -> None:
-        """Discard every in-flight partial file (shutdown path)."""
+        """Discard legacy assemblies and park resumable ones (shutdown path)."""
         for relative_path, pending in self._pending.items():
-            self._file_reconstructor.abort_partial(pending.partial)
-            logger.warning(
-                "partial_push_abandoned",
-                relative_path=relative_path,
-                chunks_received=len(pending.received_indices),
-            )
+            if pending.fingerprint is None:
+                self._file_reconstructor.abort_partial(pending.partial)
+                logger.warning(
+                    "partial_push_abandoned",
+                    relative_path=relative_path,
+                    chunks_received=len(pending.received_indices),
+                )
+            else:
+                # ADR-0032: the assembly's bookkeeping is persisted on
+                # every accepted chunk, so there is nothing left to do
+                # but leave the partial file alone — the next run
+                # restores it and the sender's next attempt continues.
+                logger.info(
+                    "partial_transfer_parked",
+                    relative_path=relative_path,
+                    chunks_received=len(pending.received_indices),
+                )
         self._pending.clear()
+
+    def _discard_partial(self, relative_path: str, pending: _PendingFile) -> None:
+        """Drop an assembly and its parked record, if any."""
+        self._pending.pop(relative_path, None)
+        self._file_reconstructor.abort_partial(pending.partial)
+        if self._registry is not None and pending.fingerprint is not None:
+            self._registry.clear(relative_path)
+
+    def _persist_partial(self, relative_path: str, pending: _PendingFile) -> None:
+        """Snapshot a resumable assembly into the registry, best-effort.
+
+        Called on every accepted chunk of a fingerprinted push: the
+        record must be as fresh as the bytes, or the crash that
+        interrupts the transfer also undoes its bookkeeping. A registry
+        write failure only degrades this transfer to non-resumable.
+        """
+        if self._registry is None or pending.fingerprint is None:
+            return
+        try:
+            partial_size = pending.partial.stat().st_size
+        except OSError:
+            partial_size = 0
+        self._registry.record(
+            ParkedPartial(
+                relative_path=relative_path,
+                fingerprint=pending.fingerprint,
+                partial_path=str(pending.partial),
+                partial_size=partial_size,
+                indices=tuple(sorted(pending.received_indices)),
+                version_counters=(
+                    dict(pending.version_vector.counters) if pending.version_vector else None
+                ),
+                dest_mtime_ns=pending.dest_mtime_ns,
+                dest_size=pending.dest_size,
+                updated_at=time.time(),
+            )
+        )
+
+    def _restore_parked(self) -> None:
+        """Reopen the assemblies a previous run parked (ADR-0032).
+
+        Every record is re-validated before it becomes live state: the
+        relative path must still resolve inside the sync root, and the
+        partial file must still exist at its recorded size (a partial
+        that vanished or was truncated underneath us is discarded, not
+        resumed — resuming from bytes we cannot vouch for is worse
+        than restarting). Records beyond `max_pending_files` are
+        dropped too, so restoring can never exceed the same bound a
+        live session enforces.
+        """
+        if self._registry is None:
+            return
+        for relative_path, parked in self._registry.snapshot().items():
+            if len(self._pending) >= self._limits.max_pending_files:
+                logger.warning(
+                    "partial_transfer_restore_refused",
+                    relative_path=relative_path,
+                    reason="too many files partially received",
+                )
+                continue
+            try:
+                resolve_within(self._sync_root, relative_path)
+                partial = Path(parked.partial_path)
+                resolve_within(self._sync_root, str(partial.relative_to(self._sync_root)))
+            except (UnsafePathError, ValueError) as exc:
+                logger.warning(
+                    "partial_transfer_restore_refused",
+                    relative_path=relative_path,
+                    reason=f"path no longer valid: {exc}",
+                )
+                self._registry.clear(relative_path)
+                continue
+            try:
+                actual_size = partial.stat().st_size
+            except OSError:
+                actual_size = -1
+            if actual_size != parked.partial_size:
+                logger.warning(
+                    "partial_transfer_restore_discarded",
+                    relative_path=relative_path,
+                    reason=f"partial file size {actual_size} != recorded {parked.partial_size}",
+                )
+                with contextlib.suppress(OSError):
+                    partial.unlink(missing_ok=True)
+                self._registry.clear(relative_path)
+                continue
+            self._pending[relative_path] = _PendingFile(
+                partial=partial,
+                received_indices=set(parked.indices),
+                version_vector=(
+                    VersionVector(dict(parked.version_counters))
+                    if parked.version_counters is not None
+                    else None
+                ),
+                # No attempt is in progress after a restart: the next
+                # arriving push starts a fresh one, counted from zero.
+                fingerprint=parked.fingerprint,
+                dest_mtime_ns=parked.dest_mtime_ns,
+                dest_size=parked.dest_size,
+            )
+            logger.info(
+                "partial_transfer_restored",
+                relative_path=relative_path,
+                chunks_received=len(parked.indices),
+            )
+
+    def _destination_unchanged(self, pending: _PendingFile, destination: Path) -> bool:
+        """Whether the destination is the file this partial was seeded from."""
+        current = _stat_fingerprint(destination)
+        if pending.dest_mtime_ns is None:
+            return current is None  # absent then, absent now
+        if current is None:
+            return False  # present then, gone now
+        return current == (pending.dest_mtime_ns, pending.dest_size)
+
+
+def _stat_fingerprint(destination: Path) -> tuple[int, int] | None:
+    """The destination's (mtime ns, size), or ``None`` if it doesn't exist.
+
+    The cheap identity a finalize-time guard can compare: a pull or a
+    local edit that lands on the destination mid-transfer changes at
+    least one of the two.
+    """
+    try:
+        stat = destination.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)

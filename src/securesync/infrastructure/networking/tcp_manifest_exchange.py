@@ -32,7 +32,7 @@ import msgpack  # type: ignore[import-untyped]
 import structlog
 
 from securesync.core.protocol import PacketType, ProtocolError
-from securesync.domain.chunk import Chunk, ChunkAlgorithm, ChunkHash, ChunkMetadata
+from securesync.domain.chunk import Chunk, ChunkAlgorithm, ChunkCollection, ChunkHash, ChunkMetadata
 from securesync.domain.chunking import ChunkRepository
 from securesync.domain.conflict import VersionVector
 from securesync.domain.crypto import AeadCipher
@@ -40,6 +40,7 @@ from securesync.domain.manifest_exchange import (
     DeleteAcknowledgement,
     ManifestExchangeTransport,
     ManifestWithVersion,
+    PartialInventory,
 )
 from securesync.domain.networking import Peer
 from securesync.infrastructure.chunking.file_chunk_repository import (
@@ -95,6 +96,20 @@ class _DeleteHandler(Protocol):
         ...
 
 
+class _PartialInventoryProvider(Protocol):
+    """Reports the partial transfer this device holds for a file (ADR-0032).
+
+    Structural, like the other callables this transport takes. The
+    provider is the push receiver's partial-transfer registry; it
+    answers "which chunks of this file am I mid-way through
+    assembling?" so a pushing peer can skip the chunks it already
+    delivered. Returning ``None`` means no partial is held — the
+    pre-0032 answer.
+    """
+
+    def __call__(self, relative_path: str) -> PartialInventory | None: ...
+
+
 class TcpManifestExchangeTransport(ManifestExchangeTransport):
     """Serves local chunk manifests to peers, and requests theirs, over real TCP."""
 
@@ -110,6 +125,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         metadata_lookup: _MetadataLookup | None = None,
         delete_handler: _DeleteHandler | None = None,
         compression_enabled: bool = True,
+        partial_inventory_provider: _PartialInventoryProvider | None = None,
     ) -> None:
         """Initialize the transport.
 
@@ -155,6 +171,14 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                 Disabled, the transport sends the exact v1.8.0 wire
                 format: no announcement, no reading of the peer's, no
                 compressed frames in either direction.
+            partial_inventory_provider: Optional callable reporting the
+                partial transfer this device holds for a file
+                (ADR-0032). When provided, manifest responses carry the
+                parked partial's fingerprint and received indices, so a
+                peer whose push was interrupted re-sends only the
+                missing chunks. ``None`` — the answer of devices
+                without resumable transfers — leaves responses exactly
+                as they were.
         """
         self._own_device_id = own_device_id
         self._listen_host = listen_host
@@ -167,6 +191,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         self._metadata_lookup = metadata_lookup
         self._delete_handler = delete_handler
         self._compression_enabled = compression_enabled
+        self._partial_inventory_provider = partial_inventory_provider
         self._active_connections = 0
         self._server: asyncio.Server | None = None
 
@@ -237,13 +262,53 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         if self._compression_enabled:
             apply_announced_capabilities(response_session, response_packet.payload)
         if not response_packet.payload["found"]:
+            # The peer has no committed manifest for this file — but it
+            # may be mid-way through assembling one from an interrupted
+            # push (ADR-0032). When it reports a partial, hand the
+            # caller a synthetic empty manifest rather than ``None``:
+            # an empty baseline makes the delta plan "transfer
+            # everything", which the caller then filters by the
+            # partial's indices — the resume path. ``None`` would
+            # discard the inventory and restart the transfer from
+            # zero. An empty collection carries no chunks, so its
+            # nominal chunk_size (validated positive) is cosmetic.
+            partial = self._partial_from_response(response_packet.payload)
+            if partial is not None:
+                return ManifestWithVersion(
+                    collection=ChunkCollection(
+                        source_path=Path(relative_path), chunk_size=1, total_size=0, chunks=()
+                    ),
+                    version=None,
+                    partial=partial,
+                )
             return None
 
         collection = collection_from_dict(response_packet.payload["collection"])
         # Peer reports its VersionVector as a counters dict (or None).
         version_payload = response_packet.payload.get("version")
         version = VersionVector(dict(version_payload["counters"])) if version_payload else None
-        return ManifestWithVersion(collection=collection, version=version)
+        return ManifestWithVersion(
+            collection=collection,
+            version=version,
+            partial=self._partial_from_response(response_packet.payload),
+        )
+
+    @staticmethod
+    def _partial_from_response(payload: dict[str, Any]) -> PartialInventory | None:
+        """Extract the peer's partial-transfer inventory, if it reported one.
+
+        Peers without resumable-transfer support send neither key; a
+        peer that sends only one is treated as reporting nothing —
+        the two keys are written together or not at all.
+        """
+        fingerprint = payload.get("partial_fingerprint")
+        indices = payload.get("partial_indices")
+        if fingerprint is None or indices is None:
+            return None
+        return PartialInventory(
+            fingerprint=str(fingerprint),
+            indices=frozenset(int(index) for index in indices),
+        )
 
     async def request_chunks(
         self, peer: Peer, relative_path: str, chunk_hashes: list[str]
@@ -421,7 +486,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         resolved = self._safe_resolve(relative_path)
         collection = self._chunk_repository.load(resolved)
         version = await self._resolve_version(relative_path)
-        return {
+        response: dict[str, Any] = {
             "found": collection is not None,
             "collection": collection_to_dict(collection) if collection is not None else None,
             # Version is included even when the chunk collection isn't found
@@ -429,6 +494,18 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             # yet, though in practice both are written together.
             "version": {"counters": version.counters} if version is not None else None,
         }
+        # ADR-0032: describe any partial transfer this device is
+        # mid-way through assembling, committed or not — the resume
+        # case is precisely a first push that never finished, where
+        # `found` is False. The provider is local state keyed by the
+        # (already path-checked) relative path, so a lookup for a path
+        # this device never received simply misses.
+        if self._partial_inventory_provider is not None:
+            inventory = self._partial_inventory_provider(relative_path)
+            if inventory is not None:
+                response["partial_fingerprint"] = inventory.fingerprint
+                response["partial_indices"] = sorted(inventory.indices)
+        return response
 
     async def _build_delete_response(self, request_payload: dict[str, Any]) -> dict[str, Any]:
         """Path-check a peer's delete notification and delegate to the handler (ADR-0028).

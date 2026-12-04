@@ -56,6 +56,16 @@ storage:
   # (the one correctness tradeoff of pruning at all — see ADR-0030).
   # Set 0 to never prune, whatever the interval.
   tombstone_retention_days: 30
+  # Resumable transfers (ADR-0032): how long a parked partial transfer
+  # — a push that was interrupted and will resume from what this
+  # device already holds — is kept before its temporary file and
+  # bookkeeping are discarded, in days. Default 7. Progress survives
+  # daemon restarts within this window, and peers re-send only the
+  # missing chunks (see docs/performance.md for the measured savings).
+  # Set 0 to disable resumable transfers entirely: partial assemblies
+  # are discarded on inactivity and shutdown exactly like releases
+  # before 1.9, and every retry re-transfers the whole file.
+  resume_retention_days: 7
 
 network:
   # Handshake server port: peers connect here to authenticate and
@@ -83,7 +93,6 @@ network:
   # sends are paced by that peer's own limiter. Default 0: no limiter
   # is built at all, and the daemon syncs as fast as the wire allows.
   bandwidth_limit_mib_s: 0.0
-
 # "DEBUG", "INFO", "WARNING", "ERROR"
 log_level: "INFO"
 ```

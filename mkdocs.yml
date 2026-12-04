@@ -115,5 +115,6 @@ nav:
       - adr/0029-compression-before-encryption.md
       - adr/0030-tombstone-reconciliation.md
       - adr/0031-bandwidth-limiting-at-the-transfer-seam.md
+      - adr/0032-resumable-transfers.md
 
 strict: true

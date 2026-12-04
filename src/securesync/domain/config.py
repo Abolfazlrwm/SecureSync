@@ -67,6 +67,14 @@ class StorageConfig:
     # against a peer that has been offline since before the deletion
     # rejoining with a stale copy; 0 disables pruning entirely.
     tombstone_retention_days: int = 30
+    # Resumable transfers (ADR-0032): how long a parked partial
+    # transfer — a push that was interrupted and will resume from what
+    # the receiver already holds — is kept before its temporary file
+    # and bookkeeping are discarded, in days. 0 disables resumable
+    # transfers entirely: partial assemblies are discarded on
+    # inactivity and shutdown exactly as before 1.9, and every retry
+    # re-transfers the whole file.
+    resume_retention_days: int = 7
 
 
 @dataclass(frozen=True, slots=True)

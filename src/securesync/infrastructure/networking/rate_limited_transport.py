@@ -69,6 +69,8 @@ class RateLimitedTransferTransport(TransferTransport):
         relative_path: str,
         total_chunks: int,
         version_vector: VersionVector | None = None,
+        manifest_fingerprint: str | None = None,
+        push_id: str | None = None,
     ) -> None:
         """See :meth:`TransferTransport.send_chunk`; paced by the upload bucket."""
         await self._upload.acquire(chunk.metadata.size)
@@ -78,6 +80,8 @@ class RateLimitedTransferTransport(TransferTransport):
             relative_path=relative_path,
             total_chunks=total_chunks,
             version_vector=version_vector,
+            manifest_fingerprint=manifest_fingerprint,
+            push_id=push_id,
         )
 
     async def request_chunks(self, peer: Peer, chunk_hashes: list[str]) -> AsyncIterator[Chunk]:

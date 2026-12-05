@@ -1,5 +1,5 @@
 .PHONY: help install lint format format-check typecheck test test-cov \
-	benchmark build audit clean docker-build docker-up docs pre-commit
+	benchmark build audit clean docker-build docker-up docs pre-commit demo-check
 
 help:
 	@echo "SecureSync — developer commands"
@@ -13,6 +13,7 @@ help:
 	@echo "  make benchmark     Run the benchmark suite (benchmarks/)"
 	@echo "  make build         Build the sdist and wheel into dist/"
 	@echo "  make audit         Audit installed dependencies (pip-audit)"
+	@echo "  make demo-check    Re-run the demo and verify the page's recorded assets match"
 	@echo "  make pre-commit    Run all pre-commit hooks against all files"
 	@echo "  make docker-build  Build the SecureSync Docker image"
 	@echo "  make docker-up     Start SecureSync via docker-compose"
@@ -49,6 +50,9 @@ build:
 audit:
 	pip freeze | grep -v "^-e" | grep -v "^securesync" > /tmp/securesync-audit.txt
 	pip-audit --strict --no-deps -r /tmp/securesync-audit.txt
+
+demo-check:
+	python scripts/render_demo_assets.py --check
 
 pre-commit:
 	pre-commit run --all-files

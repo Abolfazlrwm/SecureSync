@@ -23,6 +23,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   to start when the demo ports are already owned by a daemon from an
   aborted earlier run, instead of syncing against stale state.
 
+- CI now keeps the demo page honest by force: a new job re-runs the real
+  two-device demo on every push and compares the bytes it prints against
+  the recorded assets the demo page embeds
+  (`scripts/render_demo_assets.py --check`). Editing the demo script
+  without re-recording now fails CI instead of letting the page quietly
+  show output the script no longer produces. `make demo-check` gives
+  contributors the same check locally, and the README gained live
+  release and CodeQL badges.
+
 ### Fixed
 
 - `securesync status` and `securesync peers` read the trust store from

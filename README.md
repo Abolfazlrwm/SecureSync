@@ -6,7 +6,9 @@
 Encrypted peer-to-peer file synchronization, built from scratch in Python.
 
 [![CI](https://github.com/Abolfazlrwm/SecureSync/actions/workflows/ci.yml/badge.svg)](https://github.com/Abolfazlrwm/SecureSync/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/Abolfazlrwm/SecureSync/actions/workflows/codeql.yml/badge.svg)](https://github.com/Abolfazlrwm/SecureSync/actions/workflows/codeql.yml)
 [![codecov](https://codecov.io/gh/Abolfazlrwm/SecureSync/branch/main/graph/badge.svg)](https://codecov.io/gh/Abolfazlrwm/SecureSync)
+[![Release](https://img.shields.io/github/v/release/Abolfazlrwm/SecureSync)](https://github.com/Abolfazlrwm/SecureSync/releases)
 [![Docs](https://img.shields.io/badge/docs-securesync--zeta.vercel.app-526CF8)](https://securesync-zeta.vercel.app)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)]()

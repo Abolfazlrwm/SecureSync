@@ -125,3 +125,19 @@ jobs:
         run: |
           pip freeze | grep -v "^-e" | grep -v "^securesync" > frozen.txt
           pip-audit --strict --no-deps -r frozen.txt
+
+  demo-assets:
+    name: Demo assets match a fresh run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      # The demo page embeds a recording generated from a real run of
+      # demo/run-demo.sh. Re-run the demo here and compare the printed
+      # bytes against the committed assets, so a change to the demo
+      # script without a re-record fails CI instead of letting the page
+      # quietly show output the script no longer produces.
+      - run: python scripts/render_demo_assets.py --check

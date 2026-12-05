@@ -50,7 +50,14 @@ boundary. A change on line one shifts every boundary after it, and all
 the tail leaves the first 11 chunks byte-identical, so the delta
 calculation has something to skip. On a real deployment the same logic
 applies wherever your editor happens to write — appended logs, for
-instance, behave like the demo.
+instance, behave like the demo. For the other case there is the opt-in
+content-defined strategy
+([ADR-0033](adr/0033-content-defined-chunking.md)): its boundaries
+follow the bytes, so the line-one edit re-sends only the chunks
+overlapping the edit instead of all 12 — the
+[performance page](performance.md) measures both sides of that
+trade-off. The demo stays on the default fixed-size strategy, which is
+also why the second push can be narrated chunk by chunk.
 
 Finally the laptop runs `securesync status --files`, the read-only
 window on its own sync state. Everything it prints comes off local disk

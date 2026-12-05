@@ -4,7 +4,10 @@ SecureSync keeps a folder in sync between two machines that can reach
 each other on the network. There is no server in the middle. The devices
 find each other over mDNS, prove who they are with Ed25519 identity keys,
 and move data over an encrypted TCP connection. When a file changes, only
-the chunks that changed are sent, not the whole file. The wire itself
+the chunks that changed are sent, not the whole file — and with the
+opt-in content-defined chunking, chunk boundaries follow the bytes
+instead of fixed offsets, so an edit that shifts a file's layout re-sends
+the region around the edit rather than every chunk behind it. The wire itself
 compresses when zlib can actually shrink a payload (negotiated per
 session, bomb-guarded on the receiving side), an optional token-bucket
 cap paces transfers on a shared or metered link, and a push interrupted
@@ -65,9 +68,16 @@ case for a project at this stage, so put it to use:
 - [Performance](performance.md): recorded benchmarks and how they were
   measured.
 
-The 32 [ADRs](adr/README.md) record the design decisions and their
+The 34 [ADRs](adr/README.md) record the design decisions and their
 reasoning, including
-[ADR 0027](adr/0027-handshake-transcript-binding-gap.md), where a
+[ADR 0033](adr/0033-content-defined-chunking.md), which measures the
+honest CPU price of content-defined boundaries next to the bandwidth
+they save, and
+[ADR 0034](adr/0034-delta-layout-announcement.md), which closes a
+data-integrity gap a real two-device run exposed in the delta path —
+every committed file is now either provably matching its declared
+digests or not committed. Earlier
+[ADR 0027](adr/0027-handshake-transcript-binding-gap.md) is where a
 suspected handshake replay break turned out to be false on testing, but
 the protection was found to be accidental, and was then enforced properly
 in the v3 handshake.

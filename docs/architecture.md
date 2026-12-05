@@ -1,8 +1,10 @@
 # Architecture
 
 This page describes the architecture as it exists in the tree today:
-peer discovery, encrypted transfers, conflict resolution, and the
-SQLite metadata store.
+peer discovery, encrypted transfers over real TCP sockets, delta
+transfers with pluggable chunking, conflict resolution, and the
+SQLite metadata store. Each design decision links to the ADR that
+records it.
 
 ## Architectural Style
 
@@ -26,9 +28,10 @@ flowchart TD
 
     subgraph Infrastructure["Infrastructure Layer"]
         FS["Watchdog Watcher"]
-        NET["mDNS Discovery / Binary Transport"]
+        NET["mDNS Discovery / TCP Transport"]
         CRYPTO["Pyca Cryptography"]
         DB["SQLite Metadata Store"]
+        CHUNKS["Chunk Engine (fixed + content-defined)"]
         CONFIG["YAML Config Loader"]
     end
 
@@ -56,8 +59,8 @@ flowchart TD
 |---|---|---|
 | `presentation/` | CLI entry point, bootstrap process | `application/`, `infrastructure/` |
 | `application/` | Use-case orchestration (e.g., `SyncOrchestrator`, `ResolveConflictUseCase`, `DownloadChunksUseCase`) | `domain/` |
-| `domain/` | Entities (`Peer`, `FileMetadata`, `VersionVector`), port interfaces (`MetadataRepository`, `DiscoveryService`, `TransferTransport` — concrete adapter: `InProcessTransferTransport`, same-process peer pairs only; no socket transport yet, see ADR-0016 —, `ConflictRepository`) | nothing (pure Python) |
-| `infrastructure/` | Concrete adapters: `MdnsDiscoveryService`, `SqliteMetadataRepository`, `PycaCrypto`, `YamlConfigLoader` | `domain/`, `shared/` |
+| `domain/` | Entities (`Peer`, `FileMetadata`, `VersionVector`), port interfaces (`MetadataRepository`, `DiscoveryService`, `TransferTransport`, `ChunkingStrategy`, `ChunkRepository`, `FileWatcher`, `IdentityProvider`, `TrustedPeerRepository`, `ConflictRepository`) | nothing (pure Python) |
+| `infrastructure/` | Concrete adapters: `WatchdogFileWatcher`, `MdnsDiscoveryService`, `TcpTransferTransport` and `InProcessTransferTransport` (ADR-0017), `FixedSizeChunkingStrategy` and `ContentDefinedChunkingStrategy` (ADR-0033), `FileChunkRepository`, `SqliteMetadataRepository`, `PycaKeyExchangeProvider` and the AEAD ciphers, `YamlConfigLoader`, the handshake/manifest adapters | `domain/`, `shared/` |
 | `core/` | Cross-module concerns: `protocol.py` (binary wire protocol) | `shared/` |
 | `shared/` | Exceptions, common types | nothing |
 
@@ -72,10 +75,11 @@ flowchart TD
 | Pattern | Where | Why |
 |---|---|---|
 | Observer | `FileWatcher` → `FileSystemEventObserver` | Multiple consumers react to filesystem events asynchronously. |
-| Strategy | `ChunkingStrategy`, `MergeStrategy`, `AeadCipher` | Pluggable algorithms for chunking, conflict resolution, and encryption. |
-| Repository | `MetadataRepository` (SQLite), `PeerRepository` (In-memory) | Abstracts data persistence and peer caching from the rest of the system. |
+| Strategy | `ChunkingStrategy`, `MergeStrategy`, `AeadCipher` | Pluggable algorithms for chunking, conflict resolution, and encryption. Chunking has two implementations today — fixed-size (default) and content-defined (opt-in, ADR-0033) — and a factory (`build_chunking_strategy`) builds either from the same config keys so the daemon and the one-shot CLI cannot drift. |
+| Repository | `MetadataRepository` (SQLite), `ChunkRepository` (JSON chunk manifests on disk), `PeerRepository` (In-memory) | Abstracts data persistence and peer caching from the rest of the system. |
 | State Machine | `SyncOrchestrator` | Manages the complex lifecycle of the synchronization process (Idle, Syncing, Paused, etc.). |
-| Factory | `PycaKeyExchangeProvider` | Encapsulates the creation of cryptographic keys and sessions. |
+| Factory | `PycaKeyExchangeProvider`, `build_chunking_strategy` | Encapsulates the creation of cryptographic keys and sessions, and of the chunking strategy from config. |
+| Decorator | `RateLimitedTransferTransport` (ADR-0031) | Wraps the transfer port to pace chunk frames with a token bucket; the TCP adapter stays byte-plumbing. |
 
 ## Technology Decisions
 
@@ -97,4 +101,15 @@ We use Version Vectors for causal tracking of file changes. Each device maintain
 A fixed 32-byte header ensures fast packet identification and routing, while the MessagePack payload provides flexible, compact data encoding.
 
 ### SQLite Schema
-The metadata store uses a relational schema with `files` and `chunks` tables, ensuring referential integrity and efficient querying of large datasets.
+The metadata store uses a relational schema with `files`, `chunks`, and `tombstone_acks` tables (ADR-0030), ensuring referential integrity and efficient querying of large datasets. Chunk bytes are not cached as individual blobs; what persists is each file's chunk manifest — a JSON document in the chunk cache, keyed by a digest of the resolved source path (ADR-0010) — which serves as the baseline the next delta sync diffs against.
+
+## Where the recent design decisions live
+
+The [ADR index](adr/README.md) records every decision; these are the
+ones that shape the current transfer path:
+
+- [ADR-0029](adr/0029-compression-before-encryption.md) — wire compression, negotiated per session and applied before encryption.
+- [ADR-0031](adr/0031-bandwidth-limiting-at-the-transfer-seam.md) — optional token-bucket bandwidth cap as a transfer-port decorator.
+- [ADR-0032](adr/0032-resumable-transfers.md) — resumable pushes via a manifest fingerprint and a persisted partial-transfer registry.
+- [ADR-0033](adr/0033-content-defined-chunking.md) — content-defined chunking as an opt-in second strategy on the chunking port.
+- [ADR-0034](adr/0034-delta-layout-announcement.md) — the sender announces the chunk layout it is about to push, the receiver acknowledges, and the assembled image is verified hash-for-hash before anything commits.

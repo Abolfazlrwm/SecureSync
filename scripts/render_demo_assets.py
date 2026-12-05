@@ -159,7 +159,7 @@ def render_svg(paced: list[DemoLine]) -> bytes:
     width = max(14 * 2 + max(len(line.text) for line in paced) * char_w, 714.4)
     height = top + rows * row_h
     duration = round(sum(line.gap for line in paced), 2)
-    visible = paced[: 3 * rows]  # safety valve; the demo is ~2 viewports long
+    visible = paced[: 4 * rows]  # safety valve; the demo is ~3 viewports long
 
     # Cumulative reveal times as a fraction of the total duration.
     clock = 0.0

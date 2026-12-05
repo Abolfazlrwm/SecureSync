@@ -5,7 +5,36 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- The demo page now shows content-defined chunking doing its job, not
+  just fixed-size delta sync. After the two fixed-size pushes (12
+  chunks, then 1), both devices switch strategies — one config line
+  each, plus a daemon restart, because the chunking strategy is read at
+  startup — and the recording follows through the honest one-time
+  re-chunk (14 chunks) to the payoff: a second length-changing edit at
+  the very top of the file transfers **1** chunk, where the fixed-size
+  first act showed the same class of edit would re-send all 12. The
+  demo report's lines now carry deterministic per-line hex refs so the
+  content-defined cuts land on real content boundaries and every chunk
+  count is reproducible; the recorded assets are regenerated from the
+  real run, and two consecutive runs produce byte-identical output
+  modulo the ephemeral directory name and pid. The script also refuses
+  to start when the demo ports are already owned by a daemon from an
+  aborted earlier run, instead of syncing against stale state.
+
 ### Fixed
+
+- `securesync status` and `securesync peers` read the trust store from
+  `~/.securesync` regardless of configuration, while the daemon and
+  `sync --peer` pin peers next to the configured database — so a device
+  that had pinned a peer reported `Trusted peers: 0` (and `status` could
+  never show the peer it actually syncs with). Both commands now resolve
+  the store the way `bootstrap` and `run_sync` write it: beside
+  `storage.database_path`. `peers` grows a `--config` option; with no
+  config anywhere it keeps the home-directory fallback, matching `init`'s
+  default storage dir. Found by watching the recorded demo claim an empty
+  trust store one step after printing the pinned peer.
 
 - Documentation accuracy pass, found by auditing every doc against the
   code and the release metadata: the architecture page still claimed

@@ -2,17 +2,21 @@
 
 Reading about a sync tool is not the same as watching one move a file.
 This page runs the whole thing: two devices, a real handshake, a 784 KB
-report crossing an encrypted connection, a one-line edit, and a second
-push that moves exactly one chunk. It is the script from
+report crossing an encrypted connection, a one-line edit, a second push
+that moves exactly one chunk — and then both devices switch to
+content-defined chunking, and the same run shows what that buys: an
+edit at the very top of the file, the edit fixed boundaries punish,
+moves one chunk instead of all twelve. It is the script from
 [demo/run-demo.sh](https://github.com/Abolfazlrwm/SecureSync/blob/main/demo/run-demo.sh)
 in the repository, run for real and played back here.
 
 ![Two-device demo: laptop pushes a report to a NAS, pushes a one-line
-edit that transfers a single chunk, and shows the recorded sync state](assets/demo-run.svg)
+edit that transfers a single chunk, switches both devices to
+content-defined chunking, and shows the recorded sync state](assets/demo-run.svg)
 
 The output above is from a real run — every line, including the
 checksums, is what the terminal printed. The animation smooths the
-pauses so it plays in under twenty seconds. If you want the raw
+pauses so it plays in under thirty seconds. If you want the raw
 session instead, grab
 [demo-session.cast](assets/demo-session.cast) and run
 `asciinema cat demo-session.cast`; it replays the same output without
@@ -30,16 +34,20 @@ its three ports and waits.
 
 The laptop writes a report — 784,024 bytes, which is 12 chunks at the
 configured 64 KiB chunk size — and pushes it with
-`securesync sync report.md --peer 127.0.0.1:22010`. Before any file
-data moves, the two devices do an X25519 key exchange signed with their
-Ed25519 identity keys. This is the first time they meet, so the laptop
-pins the NAS's key into its trust store; from now on, any other key
-claiming to be `nas` is refused. Then the laptop sends a manifest of
-chunk hashes, the NAS says which ones it is missing, and 12 chunks go
-over the wire. Both sides print the same SHA-256, which is not a
-coincidence — the NAS verified every chunk against the digest the
-laptop declared before writing a byte (ADR 0027 covers how the
-handshake protects this exchange).
+`securesync sync report.md --peer 127.0.0.1:22010`. Every line of the
+report carries twelve hex characters derived (deterministically) from
+its line number, so the bytes vary enough for content-defined chunking
+to cut where the content actually changes later in the run — and so
+the chunk counts you see are a property of the script, reproducible on
+your machine. Before any file data moves, the two devices do an X25519
+key exchange signed with their Ed25519 identity keys. This is the
+first time they meet, so the laptop pins the NAS's key into its trust
+store; from now on, any other key claiming to be `nas` is refused.
+Then the laptop sends a manifest of chunk hashes, the NAS says which
+ones it is missing, and 12 chunks go over the wire. Both sides print
+the same SHA-256, which is not a coincidence — the NAS verified every
+chunk against the digest the laptop declared before writing a byte
+(ADR 0027 covers how the handshake protects this exchange).
 
 Then the last line of the report changes: `STATUS: DRAFT` becomes
 `STATUS: APPROVED`. The second push transfers **1** chunk, not 12.
@@ -50,26 +58,41 @@ boundary. A change on line one shifts every boundary after it, and all
 the tail leaves the first 11 chunks byte-identical, so the delta
 calculation has something to skip. On a real deployment the same logic
 applies wherever your editor happens to write — appended logs, for
-instance, behave like the demo. For the other case there is the opt-in
-content-defined strategy
-([ADR-0033](adr/0033-content-defined-chunking.md)): its boundaries
-follow the bytes, so the line-one edit re-sends only the chunks
-overlapping the edit instead of all 12 — the
-[performance page](performance.md) measures both sides of that
-trade-off. The demo stays on the default fixed-size strategy, which is
-also why the second push can be narrated chunk by chunk.
+instance, behave like the demo.
+
+The run then flips the script on that limitation. Both devices switch
+to the opt-in content-defined strategy
+([ADR-0033](adr/0033-content-defined-chunking.md)) — one config line
+each — and the NAS daemon restarts, because the chunking strategy is
+read at startup. Content-defined boundaries follow the bytes, which is
+exactly what a line-one edit wants: cut points sit inside the content,
+so bytes that did not change keep landing in chunks with the same
+content, whatever their offset. The price comes first, and the demo
+shows it honestly: the third push (the same laptop's line-one edit,
+under the new boundaries) transfers **14** chunks — the whole file,
+because the NAS's recorded baseline is still a fixed-size layout, and
+none of the new cuts coincide with it. Every strategy switch re-chunks
+every baseline like this once; ADR-0033 documents that cost up front.
+
+The fourth push is the payoff. The laptop edits line one again —
+`Q4 report - finalized` becomes `Q4 report - FINAL, signed off`, a
+length-changing edit at the very top of the file, the case fixed-size
+chunking handles worst — and **1** chunk crosses the network. Every
+chunk behind the edit re-derived the same cut points and the same
+digests, so the delta skipped them; the [performance page](performance.md)
+measures the same effect at larger scale. The two pushes side by side
+are the whole trade-off in four numbers: 12, 1, 14, 1.
 
 Finally the laptop runs `securesync status --files`, the read-only
 window on its own sync state. Everything it prints comes off local disk
 — the metadata database, the chunk cache, the trust store — and nothing
 goes over the network, so it cannot disturb a running daemon. It shows
-the file as tracked and live with its version vector (`{"laptop": 2}`
-after two pushes), the chunk baseline the delta calculation will compare
-against next time (12 chunks, read from the chunk cache manifest, where
-both sides actually record baselines), the storage each layer uses, the
-network settings that shaped the last transfer, and the trust store —
-which is still empty at that moment, because the pinning shown in the
-next step is exactly what fills it.
+the file as tracked and live with its version vector (`{"laptop": 4}`
+after four pushes), the chunk baseline the delta calculation will compare
+against next time (14 chunks now — the content-defined layout the last
+push installed), the storage each layer uses, the network settings that
+shaped the last transfer, and the trust store: one peer, `nas`, pinned
+on first contact and read from the same store the daemon maintains.
 
 ## Run it yourself
 
@@ -84,11 +107,13 @@ bash demo/run-demo.sh
 
 or, without a checkout, install a wheel from the
 [releases page](https://github.com/Abolfazlrwm/SecureSync/releases)
-and run `bash demo/run-demo.sh` from anywhere. It finishes in a few
-seconds, prints matching checksums twice, and removes both temporary
-devices on exit — no root, nothing persistent, and nothing leaves
-localhost. If a step fails, the NAS's `daemon.log` inside the
-temporary directory is kept until the script exits; the
+and run `bash demo/run-demo.sh` from anywhere. It finishes in well
+under a minute, prints matching checksums after every push, and removes
+both temporary devices on exit — no root, nothing persistent, and
+nothing leaves localhost. It also refuses to start if the demo ports
+are already owned by a daemon from an aborted earlier run, rather than
+syncing against stale state. If a step fails, the NAS's `daemon.log`
+inside the temporary directory is kept until the script exits; the
 [troubleshooting page](troubleshooting.md) explains the log lines.
 
 The daemon behind the NAS does watch its own sync directory — a file

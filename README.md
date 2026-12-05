@@ -19,7 +19,9 @@ The documentation is rendered at
 [securesync-zeta.vercel.app](https://securesync-zeta.vercel.app):
 architecture, the protocol spec, the security model, and all 34 ADRs.
 The [demo page](https://securesync-zeta.vercel.app/demo/) plays a
-recorded two-device run, and the script behind it ships in
+recorded two-device run — including a switch to content-defined
+chunking that turns a top-of-file edit from twelve transferred chunks
+into one — and the script behind it ships in
 [demo/run-demo.sh](demo/run-demo.sh) if you would rather run it
 yourself.
 
@@ -106,7 +108,7 @@ flowchart LR
   the network settings that shaped the last transfer
 - A `securesync` CLI (init / config / status / peers / sync / pull / daemon
   / trust) and YAML configuration with graceful shutdown
-- 967 tests at 94% line coverage, property-based tests for the decoders
+- 970 tests at 94% line coverage, property-based tests for the decoders
   and the chunk engine, and a security suite covering path traversal,
   replay, and handshake impersonation
 

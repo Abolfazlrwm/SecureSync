@@ -65,14 +65,23 @@ def config(
 
 
 @app.command()
-def peers() -> None:
+def peers(
+    config_path: str = typer.Option(
+        "config.yaml",
+        "--config",
+        "-c",
+        help="Config whose storage directory holds the trust store",
+    ),
+) -> None:
     """List trusted peers (from trusted_peers.json, no connectivity check)."""
-    # Reads the same trust store the daemon and `sync --peer` maintain.
-    # It cannot show which peers are online right now — discovery state
-    # lives inside the running daemon process — so this is a trust
-    # listing, not a liveness check.
-    storage = Path.home() / ".securesync"
-    trust_file = storage / "trusted_peers.json"
+    # Reads the same trust store the daemon and `sync --peer` maintain:
+    # next to the configured database, exactly where TOFU pinning puts
+    # it. Without a config, the historic home-directory location is the
+    # fallback, matching `init`'s default storage dir. It cannot show
+    # which peers are online right now — discovery state lives inside
+    # the running daemon process — so this is a trust listing, not a
+    # liveness check.
+    trust_file = _trust_store_path(Path(config_path))
     if not trust_file.exists():
         typer.echo(f"No trust store at {trust_file}.")
         typer.echo("Trust is pinned automatically on the first successful")
@@ -87,6 +96,36 @@ def peers() -> None:
     typer.echo(f"Trusted peers (from {trust_file}, no connectivity check):")
     for device_id, key_hex in peers.items():
         typer.echo(f"  {device_id}: {key_hex[:8]}...")
+
+
+def _trust_store_path(config_path: Path) -> Path:
+    """Locate ``trusted_peers.json`` the way the daemon and sync write it.
+
+    The trust file lives next to the configured database (see
+    ``bootstrap`` and ``run_sync``, which both derive their storage
+    directory from ``storage.database_path``'s parent). A config in the
+    home directory or the current directory is consulted the same way
+    ``_load_config`` finds one; with no config at all, the home
+    directory default stands in.
+    """
+    home_config = Path.home() / ".securesync" / "config.yaml"
+    for candidate in (home_config, Path.cwd() / "config.yaml"):
+        if candidate.exists():
+            cfg = yaml.safe_load(candidate.read_text()) or {}
+            db_path = (cfg.get("storage") or {}).get("database_path")
+            if db_path:
+                storage_dir = Path(str(db_path)).expanduser().resolve().parent
+                return storage_dir / "trusted_peers.json"
+            break
+    # -c points at an explicit config: honor its storage section even
+    # when it is neither of the two auto-discovered locations.
+    if config_path.exists() and config_path not in (home_config, Path.cwd() / "config.yaml"):
+        cfg = yaml.safe_load(config_path.read_text()) or {}
+        db_path = (cfg.get("storage") or {}).get("database_path")
+        if db_path:
+            storage_dir = Path(str(db_path)).expanduser().resolve().parent
+            return storage_dir / "trusted_peers.json"
+    return Path.home() / ".securesync" / "trusted_peers.json"
 
 
 @app.command()
@@ -537,8 +576,10 @@ def status(
         else "  bandwidth limit: none (line speed)"
     )
 
-    # Trusted peers
-    trust_file = Path.home() / ".securesync" / "trusted_peers.json"
+    # Trusted peers — the same store the daemon and `sync --peer` write:
+    # next to the configured database (ADR-0019's TOFU pin), not a
+    # home-directory default. Resolved the way `bootstrap` resolves it.
+    trust_file = db_path.resolve().parent / "trusted_peers.json"
     if trust_file.exists():
         peers = json.loads(trust_file.read_text())
         typer.echo(f"\nTrusted peers: {len(peers)}")

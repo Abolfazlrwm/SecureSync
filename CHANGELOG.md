@@ -3,6 +3,26 @@
 All notable changes to this project are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- Documentation accuracy pass, found by auditing every doc against the
+  code and the release metadata: the architecture page still claimed
+  there was "no socket transport yet" and pointed at the in-process
+  transport as the only adapter — a direct contradiction of the real
+  TCP transport the demo and the end-to-end tests run on; it now lists
+  the actual port set and adapters (`TcpTransferTransport`, both
+  chunking strategies, the chunk repository, the watcher) and links the
+  five ADRs shaping the current transfer path. The landing page said
+  "32 ADRs" (34 now) and never mentioned content-defined chunking or
+  the ADR-0034 integrity fix; the README had the same stale ADR count.
+  The demo page's chunk-by-chunk narration now names the opt-in
+  content-defined strategy as the answer to the line-one-edit case it
+  deliberately avoids. The repository description on GitHub still
+  advertised "766 tests at 95%" from an earlier release — updated to
+  the real numbers.
+
 ## [1.10.0] - 2026-12-04
 
 ### Added

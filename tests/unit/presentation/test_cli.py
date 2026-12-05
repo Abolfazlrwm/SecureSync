@@ -103,6 +103,54 @@ class TestPeersCommand:
         assert "device-a: 01234567..." in result.stdout
         assert "device-b: fedcba98..." in result.stdout
 
+    def test_reads_trust_store_next_to_the_configured_database(self, _fake_home: Path) -> None:
+        """With a config present, the store sits beside its database.
+
+        Same rule as the daemon and `sync --peer`; the home-directory
+        location is only the no-config fallback.
+        """
+        (Path.cwd() / "config.yaml").write_text(
+            yaml.dump(
+                {
+                    "device_id": "laptop",
+                    "storage": {"database_path": "storage/metadata.db"},
+                }
+            )
+        )
+        storage = _fake_home / "storage"
+        storage.mkdir(parents=True)
+        (storage / "trusted_peers.json").write_text(json.dumps({"nas": "ab" * 32}))
+        # A decoy at the fallback location must be ignored.
+        legacy = _fake_home / ".securesync"
+        legacy.mkdir()
+        (legacy / "trusted_peers.json").write_text(json.dumps({"stranger": "cd" * 32}))
+
+        result = runner.invoke(app, ["peers"])
+
+        assert result.exit_code == 0
+        assert "nas: abababab..." in result.stdout
+        assert "stranger" not in result.stdout
+
+    def test_explicit_config_flag_selects_that_store(self, _fake_home: Path) -> None:
+        device_dir = _fake_home / "other-device"
+        device_dir.mkdir()
+        (device_dir / "config.yaml").write_text(
+            yaml.dump(
+                {
+                    "device_id": "nas",
+                    "storage": {"database_path": str(device_dir / "storage" / "metadata.db")},
+                }
+            )
+        )
+        trust_dir = device_dir / "storage"
+        trust_dir.mkdir()
+        (trust_dir / "trusted_peers.json").write_text(json.dumps({"laptop": "ab" * 32}))
+
+        result = runner.invoke(app, ["peers", "-c", str(device_dir / "config.yaml")])
+
+        assert result.exit_code == 0
+        assert "laptop: abababab..." in result.stdout
+
 
 class TestSyncCommand:
     def test_requires_peer_option(self) -> None:
@@ -430,9 +478,9 @@ class TestStatusCommand:
         (_fake_home / "storage" / "chunks" / "manifest.json").write_text("{}")
         (_fake_home / "sync").mkdir()
         (_fake_home / "sync" / "report.md").write_bytes(b"x" * 2048)
-        trust_dir = _fake_home / ".securesync"
-        trust_dir.mkdir(exist_ok=True)
-        (trust_dir / "trusted_peers.json").write_text(
+        # The trust store lives next to the configured database — the
+        # same location the daemon's TOFU pin writes it.
+        (_fake_home / "storage" / "trusted_peers.json").write_text(
             json.dumps({"peer-b": "ab" * 32, "peer-c": "cd" * 32})
         )
 
@@ -451,6 +499,32 @@ class TestStatusCommand:
         assert "sync dir: sync (1 files," in result.stdout
         assert "Trusted peers: 2" in result.stdout
         assert "online state lives in the running daemon" in result.stdout
+
+    def test_trust_store_comes_from_the_configured_storage_dir(self, _fake_home: Path) -> None:
+        """The home-directory default must not shadow the config's store.
+
+        The daemon and `sync --peer` pin peers next to the configured
+        database; status reading `~/.securesync` instead would report
+        zero trusted peers for a device that has pinned one (and could
+        show a peer this device never met).
+        """
+        self._write_config(_fake_home)
+        self._seed_store(_fake_home)
+        (_fake_home / "sync").mkdir()
+        # A pinned peer in the config's storage dir...
+        (_fake_home / "storage").mkdir(exist_ok=True)
+        (_fake_home / "storage" / "trusted_peers.json").write_text(json.dumps({"nas": "ab" * 32}))
+        # ...and a decoy in the historic home location.
+        legacy = _fake_home / ".securesync"
+        legacy.mkdir()
+        (legacy / "trusted_peers.json").write_text(json.dumps({"stranger": "cd" * 32}))
+
+        result = runner.invoke(app, ["status", "-c", "config.yaml"])
+
+        assert result.exit_code == 0
+        assert "Trusted peers: 1" in result.stdout
+        assert "nas" in result.stdout
+        assert "stranger" not in result.stdout
 
     def test_files_flag_lists_each_tracked_file(self, _fake_home: Path) -> None:
         self._write_config(_fake_home)

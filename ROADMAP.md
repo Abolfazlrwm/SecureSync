@@ -105,7 +105,7 @@
   peer discovery, one by the filesystem watcher — the latter now also
   proves a deletion propagating to the peer), plus property-based
   tests for the decoders and chunking, and security tests for path
-  traversal, replay, and handshake impersonation. 967 tests, 94%
+  traversal, replay, and handshake impersonation. 970 tests, 94%
   line coverage.
 
 ## Next up

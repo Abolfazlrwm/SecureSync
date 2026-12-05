@@ -116,5 +116,7 @@ nav:
       - adr/0030-tombstone-reconciliation.md
       - adr/0031-bandwidth-limiting-at-the-transfer-seam.md
       - adr/0032-resumable-transfers.md
+      - adr/0033-content-defined-chunking.md
+      - adr/0034-delta-layout-announcement.md
 
 strict: true

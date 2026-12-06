@@ -48,16 +48,19 @@ jobs:
           echo "Publishing $TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern "*.whl" --pattern "*.tar.gz" --dir dist
-          ls dist/
+            --pattern "*.whl" --pattern "*.tar.gz" --pattern "*-sbom.json" --dir verified
+          ls verified/
 
       - name: Verify checksums before uploading
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "${{ steps.release.outputs.tag }}" \
-            --repo "$GITHUB_REPOSITORY" --pattern "SHA256SUMS.txt" --dir dist --clobber
-          cd dist && sha256sum -c SHA256SUMS.txt
+            --repo "$GITHUB_REPOSITORY" --pattern "SHA256SUMS.txt" --dir verified
+          (cd verified && sha256sum --strict -c SHA256SUMS.txt)
+          # The SBOM is checksummed, but only Python distributions go to PyPI.
+          mkdir dist
+          cp verified/*.whl verified/*.tar.gz dist/
 
       - name: Check for PyPI credentials
         id: creds

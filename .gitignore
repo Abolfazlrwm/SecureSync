@@ -18,6 +18,10 @@ htmlcov/
 .ruff_cache/
 
 # SecureSync runtime artifacts
+identity.private
+identity.public
+trusted_peers.json
+partial_transfers.json
 *.db
 *.db-journal
 .securesync/

@@ -1,5 +1,6 @@
 """Unit tests for YamlConfigLoader."""
 
+import pytest
 import yaml
 
 from securesync.domain.config import RuntimeProfile
@@ -147,3 +148,46 @@ def test_chunking_strategy_round_trips_from_yaml(tmp_path) -> None:
 
     assert config.storage.chunking_strategy == "content-defined"
     assert config.storage.cdc_avg_chunk_size == 512 * 1024
+
+
+@pytest.mark.parametrize("section", ["storage", "network"])
+def test_config_rejects_non_mapping_section(tmp_path, section):
+    config = tmp_path / "device.yaml"
+    config.write_text(yaml.safe_dump({section: ["unexpected"]}))
+    with pytest.raises(ValueError, match=section):
+        YamlConfigLoader.load(str(config))
+
+
+@pytest.mark.parametrize("unsafe", ["state", "cache", "parent_cache"])
+def test_runtime_rejects_overlapping_storage(tmp_path, unsafe):
+    shared = tmp_path / "shared"
+    state = shared / "state" if unsafe == "state" else tmp_path / "state"
+    cache = {"state": state / "chunks", "cache": shared / "cache", "parent_cache": tmp_path}[unsafe]
+    storage = {
+        "sync_directory": str(shared),
+        "database_path": str(state / "metadata.db"),
+        "chunk_repository_path": str(cache),
+    }
+    config = tmp_path / "device.yaml"
+    config.write_text(yaml.safe_dump({"storage": storage}))
+    with pytest.raises(ValueError, match="storage"):
+        YamlConfigLoader.load_for_sync(str(config))
+    assert list(tmp_path.iterdir()) == [config]
+
+
+def test_runtime_rejects_a_config_inside_the_shared_tree(tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    config = shared / "config.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "storage": {
+                    "sync_directory": str(shared),
+                    "database_path": str(tmp_path / "state" / "db"),
+                }
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="configuration file"):
+        YamlConfigLoader.load_for_sync(str(config))

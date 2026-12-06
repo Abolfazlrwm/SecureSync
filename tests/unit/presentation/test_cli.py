@@ -668,3 +668,18 @@ class TestStatusCommand:
         assert result.exit_code == 0
         assert "discovery: enabled" in result.stdout
         assert "bandwidth limit: none (line speed)" in result.stdout
+
+
+@pytest.mark.parametrize("safe", [True, False])
+def test_check_storage_does_not_initialize_device(tmp_path: Path, safe: bool) -> None:
+    sync = tmp_path / "sync"
+    state = tmp_path / "state" if safe else sync
+    config = tmp_path / "custom.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {"storage": {"sync_directory": str(sync), "database_path": str(state / "db")}}
+        )
+    )
+    result = runner.invoke(app, ["check-storage", "-c", str(config)])
+    assert result.exit_code == (0 if safe else 1)
+    assert list(tmp_path.iterdir()) == [config]

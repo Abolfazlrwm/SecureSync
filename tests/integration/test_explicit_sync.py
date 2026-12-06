@@ -146,6 +146,11 @@ class TestExplicitSync:
         config_a, sync_a = _write_config(tmp_path, device_id="device-a", base_port=19710)
         config_b, sync_b = _write_config(tmp_path, device_id="device-b", base_port=19720)
 
+        for path in (config_a, config_b):
+            cfg = yaml.safe_load(path.read_text())
+            cfg["storage"]["chunk_repository_path"] = str(path.parent / "manifests")
+            path.write_text(yaml.safe_dump(cfg))
+
         with (
             patch("securesync.infrastructure.networking.mdns_discovery.Zeroconf"),
             patch("securesync.infrastructure.networking.mdns_discovery.ServiceBrowser"),
@@ -164,6 +169,18 @@ class TestExplicitSync:
                 assert outcomes[0].direction == "push"
 
                 await _wait_for_file(sync_b / "report.md", _REPORT_BODY)
+
+                for config, local_file in (
+                    (config_a, sync_a / "report.md"),
+                    (config_b, sync_b / "report.md"),
+                ):
+                    repo = FileChunkRepository(storage_dir=config.parent / "manifests")
+                    for _ in range(100):
+                        if await asyncio.to_thread(repo.load, local_file) is not None:
+                            break
+                        await asyncio.sleep(_POLL_INTERVAL)
+                    else:
+                        pytest.fail("baseline not saved in the configured cache")
 
                 # Trust-on-first-use: the handshake pinned device-b's
                 # identity into the same trust store the daemon reads.

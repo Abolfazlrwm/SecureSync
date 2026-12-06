@@ -64,6 +64,21 @@ def config(
     typer.echo(json.dumps(redacted, indent=2, default=str))
 
 
+@app.command("check-storage")
+def check_storage(
+    config_path: str = typer.Option("config.yaml", "--config", "-c", help="Path to config file"),
+) -> None:
+    """Check sync/state separation without writing files or connecting to peers."""
+    from securesync.infrastructure.config.yaml_config_loader import YamlConfigLoader
+
+    try:
+        YamlConfigLoader.load_for_sync(config_path)
+    except (OSError, ValueError, TypeError) as exc:
+        typer.echo(f"Storage check failed: {exc}", err=True)
+        raise typer.Exit(1) from None
+    typer.echo("Storage layout OK: private state and chunk cache are outside the shared tree.")
+
+
 @app.command()
 def peers(
     config_path: str = typer.Option(
@@ -473,7 +488,7 @@ def status(
     device_id = cfg.get("device_id")
     sync_dir = Path(storage.get("sync_directory", "."))
     db_path = Path(storage.get("database_path", "metadata.db"))
-    chunk_dir = Path(storage.get("chunk_repository_path", "chunks"))
+    chunk_dir = Path(storage.get("chunk_repository_path", db_path.resolve().parent / "chunks"))
 
     typer.echo(f"SecureSync status (config: {config_path})")
     typer.echo(f"  device_id: {device_id if device_id else '(unset — generated on first run)'}")

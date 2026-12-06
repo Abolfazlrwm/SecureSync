@@ -131,7 +131,7 @@ async def bootstrap(
     logger.info("application_bootstrap_started", config_path=config_path)
 
     # 1. Load configuration.
-    config = YamlConfigLoader.load(config_path)
+    config = YamlConfigLoader.load_for_sync(config_path)
     device_id = config.device_id or str(uuid.uuid4())
     hostname = socket.gethostname()
 
@@ -248,7 +248,7 @@ async def bootstrap(
         chunk_size=config.storage.chunk_size,
         cdc_avg_chunk_size=config.storage.cdc_avg_chunk_size,
     )
-    chunk_repository = FileChunkRepository(storage_dir=storage_dir / "chunks")
+    chunk_repository = FileChunkRepository(storage_dir=Path(config.storage.chunk_repository_path))
 
     # The file-sync pipeline (manifest exchange + delta + transfer +
     # version-aware direction). Without it, auto-push-on-discovery

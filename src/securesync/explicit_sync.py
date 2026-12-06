@@ -118,7 +118,10 @@ async def sync_paths(
             sync root or doesn't exist, or the peer couldn't be
             reached for a handshake.
     """
-    config = YamlConfigLoader.load(config_path)
+    try:
+        config = YamlConfigLoader.load_for_sync(config_path)
+    except (OSError, ValueError, TypeError) as exc:
+        raise ExplicitSyncError(f"Invalid sync configuration: {exc}") from exc
     device_id = config.device_id or "explicit-sync"
     storage_dir = Path(config.storage.database_path).resolve().parent  # noqa: ASYNC240
     sync_root = Path(config.storage.sync_directory).resolve()  # noqa: ASYNC240
@@ -169,7 +172,9 @@ async def sync_paths(
         transport = TcpTransferTransport(
             device_id, "127.0.0.1", config.network.transfer_port, cipher, sessions
         )
-        chunk_repository = FileChunkRepository(storage_dir=storage_dir / "chunks")
+        chunk_repository = FileChunkRepository(
+            storage_dir=Path(config.storage.chunk_repository_path)
+        )
         manifest_exchange = TcpManifestExchangeTransport(
             device_id,
             "127.0.0.1",

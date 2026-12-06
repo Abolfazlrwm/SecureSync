@@ -15,6 +15,21 @@ Right now two sources exist:
 Command-line flags and `SECURESYNC_*` environment variables are planned
 but not implemented yet; the daemon only takes `--config`.
 
+## Check the storage layout before starting
+
+Run `securesync check-storage -c config.yaml` from the daemon's working
+directory. It reads the configuration without creating a database, generating keys,
+or opening a socket; an invalid layout exits nonzero. This is a layout check,
+not a permissions or connectivity probe.
+
+The database directory also holds the device identity and peer pins. Keep
+it and the daemon configuration outside the sync tree, and use a separate, non-overlapping chunk cache.
+An empty config is not a safe deployment layout. Relative paths are relative
+to the process working directory. When the cache path is omitted it defaults
+to `chunks` beside the database. Earlier versions ignored an explicit cache
+path at runtime: point it at the existing cache to retain baselines when
+upgrading. No files are moved automatically.
+
 ## Schema (`config.yaml`)
 
 ```yaml

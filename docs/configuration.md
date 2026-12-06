@@ -30,6 +30,16 @@ to `chunks` beside the database. Earlier versions ignored an explicit cache
 path at runtime: point it at the existing cache to retain baselines when
 upgrading. No files are moved automatically.
 
+## Device identity across upgrades
+
+New installations use a stable ID derived from the public signing key. The
+daemon and one-shot commands therefore agree even when `device_id` is omitted.
+Explicit names, including a legacy literal `auto`, keep their meaning: changing
+a name creates a different version-vector participant. Existing installations
+that need to retain a previous name should configure it explicitly. Verify
+fingerprints out of band when pairing; no trust pins are migrated or removed.
+Re-running `init` leaves the existing configuration unchanged.
+
 ## Schema (`config.yaml`)
 
 ```yaml
@@ -37,7 +47,7 @@ upgrading. No files are moved automatically.
 # only "production" is meaningfully wired today.
 profile: "production"
 
-# Omit (or null) to have a fresh UUID generated on first run.
+# Omit (or null) for a stable ID derived from the persistent device identity.
 device_id: null
 
 storage:

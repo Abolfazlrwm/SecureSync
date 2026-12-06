@@ -5,7 +5,6 @@ import contextlib
 import signal
 import socket
 import sys
-import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -132,7 +131,6 @@ async def bootstrap(
 
     # 1. Load configuration.
     config = YamlConfigLoader.load_for_sync(config_path)
-    device_id = config.device_id or str(uuid.uuid4())
     hostname = socket.gethostname()
 
     # 2. Wire dependencies — every adapter here is a real implementation.
@@ -166,6 +164,7 @@ async def bootstrap(
 
     identity_provider = Ed25519IdentityProvider(storage_dir)
     own_identity = identity_provider.load_or_create()
+    device_id = config.device_id or own_identity.default_device_id
     # Real fingerprint now: the identity's own public key, not a
     # display-only hash of the device_id.
     fingerprint = own_identity.public_key.hex()[:16]

@@ -122,7 +122,6 @@ async def sync_paths(
         config = YamlConfigLoader.load_for_sync(config_path)
     except (OSError, ValueError, TypeError) as exc:
         raise ExplicitSyncError(f"Invalid sync configuration: {exc}") from exc
-    device_id = config.device_id or "explicit-sync"
     storage_dir = Path(config.storage.database_path).resolve().parent  # noqa: ASYNC240
     sync_root = Path(config.storage.sync_directory).resolve()  # noqa: ASYNC240
 
@@ -135,6 +134,7 @@ async def sync_paths(
     try:
         identity_provider = Ed25519IdentityProvider(storage_dir)
         own_identity = identity_provider.load_or_create()
+        device_id = config.device_id or own_identity.default_device_id
 
         sessions = SessionStore()
         handshake = X25519Handshake(

@@ -142,12 +142,17 @@ async def _wait_for_baseline(storage_dir: Path, file_path: Path) -> None:
 
 
 class TestExplicitSync:
-    async def test_push_moves_a_new_file_and_pins_the_peer(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("named", [True, False])
+    async def test_push_moves_a_new_file_and_pins_the_peer(
+        self, tmp_path: Path, named: bool
+    ) -> None:
         config_a, sync_a = _write_config(tmp_path, device_id="device-a", base_port=19710)
         config_b, sync_b = _write_config(tmp_path, device_id="device-b", base_port=19720)
 
         for path in (config_a, config_b):
             cfg = yaml.safe_load(path.read_text())
+            if not named:
+                del cfg["device_id"]
             cfg["storage"]["chunk_repository_path"] = str(path.parent / "manifests")
             path.write_text(yaml.safe_dump(cfg))
 
@@ -186,14 +191,24 @@ class TestExplicitSync:
                 # identity into the same trust store the daemon reads.
                 trust_file = tmp_path / "device-a" / "storage" / "trusted_peers.json"
                 pinned = json.loads(trust_file.read_text())
-                assert "device-b" in pinned
+
+                def expected_name(config: Path, name: str) -> str:
+                    if named:
+                        return name
+                    from hashlib import sha256
+
+                    return sha256(
+                        (config.parent / "storage/identity.public").read_bytes()
+                    ).hexdigest()[:32]
+
+                assert set(pinned) == {expected_name(config_b, "device-b")}
 
                 # The receiver recorded the version vector the push
                 # carried, not one it invented.
                 assert device_b.orchestrator is not None
                 meta = await device_b.orchestrator.metadata_repo.get_file_metadata("report.md")
                 assert meta is not None
-                assert meta.version_vector.counters.get("device-a") == 1
+                assert meta.version_vector.counters.get(expected_name(config_a, "device-a")) == 1
             finally:
                 await device_b.stop()
 

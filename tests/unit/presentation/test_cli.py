@@ -132,6 +132,11 @@ class TestPeersCommand:
         assert "stranger" not in result.stdout
 
     def test_explicit_config_flag_selects_that_store(self, _fake_home: Path) -> None:
+        home = _fake_home / ".securesync"
+        home.mkdir()
+        (home / "config.yaml").write_text(
+            yaml.safe_dump({"storage": {"database_path": "decoy/db"}})
+        )
         device_dir = _fake_home / "other-device"
         device_dir.mkdir()
         (device_dir / "config.yaml").write_text(
@@ -150,6 +155,12 @@ class TestPeersCommand:
 
         assert result.exit_code == 0
         assert "laptop: abababab..." in result.stdout
+
+
+def test_missing_explicit_peer_config_does_not_fall_back() -> None:
+    result = runner.invoke(app, ["peers", "-c", "no-such-config.yaml"])
+    assert result.exit_code == 1
+    assert "no-such-config.yaml" in result.output
 
 
 class TestSyncCommand:
@@ -268,14 +279,23 @@ class TestInitCommand:
         assert "Fingerprint:" in result.stdout
 
         written = yaml.safe_load((target / "config.yaml").read_text())
-        assert written["device_id"] == "auto"
+        from hashlib import sha256
+
+        assert (
+            written["device_id"]
+            == sha256((target / "identity.public").read_bytes()).hexdigest()[:32]
+        )
         assert written["network"]["port"] == 8080
 
     def test_init_is_idempotent_and_reuses_identity(self, tmp_path: Path) -> None:
         target = tmp_path / "device-storage"
 
         first = runner.invoke(app, ["init", "--storage-dir", str(target)])
+        config = target / "config.yaml"
+        custom = b"# Managed by the operator\ndevice_id: custom-node\n"
+        config.write_bytes(custom)
         second = runner.invoke(app, ["init", "--storage-dir", str(target)])
+        assert config.read_bytes() == custom
 
         assert first.exit_code == 0
         assert second.exit_code == 0

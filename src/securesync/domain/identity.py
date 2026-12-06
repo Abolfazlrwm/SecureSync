@@ -12,6 +12,7 @@ presented last time.
 
 from __future__ import annotations
 
+import hashlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
@@ -28,6 +29,11 @@ class IdentityKeyPair:
 
     private_key: bytes
     public_key: bytes
+
+    @property
+    def default_device_id(self) -> str:
+        """Stable 128-bit identifier for this key when no name is configured."""
+        return hashlib.sha256(self.public_key).hexdigest()[:32]
 
 
 class IdentityProvider(ABC):

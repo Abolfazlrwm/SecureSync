@@ -81,8 +81,8 @@ def check_storage(
 
 @app.command()
 def peers(
-    config_path: str = typer.Option(
-        "config.yaml",
+    config_path: str | None = typer.Option(
+        None,
         "--config",
         "-c",
         help="Config whose storage directory holds the trust store",
@@ -96,7 +96,11 @@ def peers(
     # which peers are online right now — discovery state lives inside
     # the running daemon process — so this is a trust listing, not a
     # liveness check.
-    trust_file = _trust_store_path(Path(config_path))
+    try:
+        trust_file = _trust_store_path(Path(config_path) if config_path is not None else None)
+    except (OSError, ValueError, TypeError) as exc:
+        typer.echo(f"Could not locate trust store: {exc}", err=True)
+        raise typer.Exit(1) from None
     if not trust_file.exists():
         typer.echo(f"No trust store at {trust_file}.")
         typer.echo("Trust is pinned automatically on the first successful")
@@ -113,34 +117,18 @@ def peers(
         typer.echo(f"  {device_id}: {key_hex[:8]}...")
 
 
-def _trust_store_path(config_path: Path) -> Path:
-    """Locate ``trusted_peers.json`` the way the daemon and sync write it.
+def _trust_store_path(config_path: Path | None) -> Path:
+    """An explicit config is authoritative; auto-discover only when omitted."""
+    from securesync.infrastructure.config.yaml_config_loader import YamlConfigLoader
 
-    The trust file lives next to the configured database (see
-    ``bootstrap`` and ``run_sync``, which both derive their storage
-    directory from ``storage.database_path``'s parent). A config in the
-    home directory or the current directory is consulted the same way
-    ``_load_config`` finds one; with no config at all, the home
-    directory default stands in.
-    """
-    home_config = Path.home() / ".securesync" / "config.yaml"
-    for candidate in (home_config, Path.cwd() / "config.yaml"):
-        if candidate.exists():
-            cfg = yaml.safe_load(candidate.read_text()) or {}
-            db_path = (cfg.get("storage") or {}).get("database_path")
-            if db_path:
-                storage_dir = Path(str(db_path)).expanduser().resolve().parent
-                return storage_dir / "trusted_peers.json"
-            break
-    # -c points at an explicit config: honor its storage section even
-    # when it is neither of the two auto-discovered locations.
-    if config_path.exists() and config_path not in (home_config, Path.cwd() / "config.yaml"):
-        cfg = yaml.safe_load(config_path.read_text()) or {}
-        db_path = (cfg.get("storage") or {}).get("database_path")
-        if db_path:
-            storage_dir = Path(str(db_path)).expanduser().resolve().parent
-            return storage_dir / "trusted_peers.json"
-    return Path.home() / ".securesync" / "trusted_peers.json"
+    home = Path.home() / ".securesync"
+    if config_path is None:
+        candidates = (home / "config.yaml", Path.cwd() / "config.yaml")
+        config_path = next((path for path in candidates if path.exists()), None)
+    if config_path is None:
+        return home / "trusted_peers.json"
+    config = YamlConfigLoader.load(str(config_path))
+    return Path(config.storage.database_path).resolve().parent / "trusted_peers.json"
 
 
 @app.command()
@@ -198,7 +186,7 @@ def init(
     keypair: IdentityKeyPair = identity_provider.load_or_create()
 
     config = {
-        "device_id": "auto",
+        "device_id": keypair.default_device_id,
         "profile": "production",
         "storage": {
             "sync_directory": str(resolved / "sync"),
@@ -217,10 +205,15 @@ def init(
     }
 
     config_path = resolved / "config.yaml"
-    config_path.write_text(yaml.dump(config, default_flow_style=False))
+    try:
+        with config_path.open("x", encoding="utf-8") as stream:
+            yaml.safe_dump(config, stream, default_flow_style=False)
+    except FileExistsError:
+        typer.echo(f"Existing config preserved: {config_path}")
+    else:
+        typer.echo(f"Config written to: {config_path}")
 
-    typer.echo(f"Identity generated and saved to: {resolved / 'identity.private'}")
-    typer.echo(f"Config written to: {config_path}")
+    typer.echo(f"Device identity: {resolved / 'identity.private'}")
     typer.echo(f"Fingerprint: {keypair.public_key.hex()[:16]}")
 
 
@@ -491,7 +484,7 @@ def status(
     chunk_dir = Path(storage.get("chunk_repository_path", db_path.resolve().parent / "chunks"))
 
     typer.echo(f"SecureSync status (config: {config_path})")
-    typer.echo(f"  device_id: {device_id if device_id else '(unset — generated on first run)'}")
+    typer.echo(f"  device_id: {device_id if device_id else '(derived from device identity)'}")
     typer.echo(f"  sync directory: {sync_dir}")
 
     # Files

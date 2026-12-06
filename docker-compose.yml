@@ -6,7 +6,9 @@ services:
     build: .
     container_name: securesync-a
     hostname: securesync-a
+    command: ["daemon", "--config", "/home/securesync/config.yaml"]
     volumes:
+      - state-a:/home/securesync/state
       - ./examples/data/peer-a:/home/securesync/data
       - ./examples/config/peer-a.yaml:/home/securesync/config.yaml:ro
     ports:
@@ -20,7 +22,9 @@ services:
     build: .
     container_name: securesync-b
     hostname: securesync-b
+    command: ["daemon", "--config", "/home/securesync/config.yaml"]
     volumes:
+      - state-b:/home/securesync/state
       - ./examples/data/peer-b:/home/securesync/data
       - ./examples/config/peer-b.yaml:/home/securesync/config.yaml:ro
     ports:
@@ -33,3 +37,7 @@ services:
 networks:
   securesync-net:
     driver: bridge
+
+volumes:
+  state-a:
+  state-b:

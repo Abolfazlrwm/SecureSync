@@ -24,7 +24,7 @@ flowchart TB
         AppB --- VolB
     end
 
-    AppA <==>|"TCP 22000 + UDP 21027<br/>(TLS + application-layer AEAD)"| AppB
+    AppA <==>|"Three TCP ports per peer<br/>(authenticated handshake and AEAD frames)"| AppB
 
     subgraph NativeHost["Alternative: native install (no container)"]
         AppN["securesync process<br/>(systemd service)"]
@@ -45,7 +45,14 @@ docker compose up --build
 `securesync-b`) on a shared bridge network, each with its own data volume
 and config file under `examples/`. This is the fastest way to see two
 peers discover and sync with each other without needing two physical
-machines.
+machines. The bind-mounted shared folders must exist and be writable by the
+container user; create `examples/data/peer-a` and `examples/data/peer-b` on
+the host before starting. Private device state is kept in per-peer named
+volumes, not in either shared folder. Do not remove those volumes when
+recreating the containers. Before upgrading an older demo, back up its
+existing database, cache, trust store and identity pair from the stopped
+containers and restore them together under the new state mount. Do not
+start with an empty identity store if you intend to preserve existing pins.
 
 ## Running as a single container
 
@@ -53,10 +60,11 @@ machines.
 docker build -t securesync:dev .
 docker run -d \
   --name securesync \
-  -p 22000:22000/tcp -p 21027:21027/udp \
+  -p 22000:22000/tcp -p 22002:22002/tcp -p 22003:22003/tcp \
+  -v securesync-state:/home/securesync/state \
   -v securesync-data:/home/securesync/data \
-  -v ./config.yaml:/home/securesync/config.yaml:ro \
-  securesync:dev
+  -v "$PWD/examples/config/peer-a.yaml:/home/securesync/config.yaml:ro" \
+  securesync:dev daemon -c /home/securesync/config.yaml
 ```
 
 The image runs as a non-root user (`securesync`) — see the Dockerfile.
@@ -83,10 +91,15 @@ WantedBy=multi-user.target
 
 | Port | Protocol | Purpose |
 |---|---|---|
-| 21027 | UDP | Peer discovery (broadcast) |
-| 22000 | TCP | Encrypted sync traffic (TLS + AEAD) |
+| 5353 | UDP | mDNS discovery on the local link (requires multicast) |
+| 22000 | TCP | Peer A handshake (`network.port`) |
+| 22002 | TCP | Peer A chunk transfer (`network.transfer_port`) |
+| 22003 | TCP | Peer A manifest exchange (`network.manifest_port`) |
 
-Both are configurable — see `docs/configuration.md`.
+These TCP values are from the example; Peer B uses 22010, 22012 and
+22013. The built-in TCP defaults are 8080, 8082 and 8083. Publishing TCP
+ports does not enable mDNS across networks. This is SecureSync's own
+protocol, not TLS.
 
 ## Upgrading
 

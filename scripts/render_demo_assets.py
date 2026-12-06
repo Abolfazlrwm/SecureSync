@@ -262,12 +262,22 @@ def main() -> None:
         action="store_true",
         help="exit 1 when the committed assets differ from a fresh run",
     )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        help="also save this run's assets here (useful when diagnosing a failed --check)",
+    )
     args = parser.parse_args()
 
     lines = run_demo()
     paced = pace(lines)
     cast = render_cast(paced)
     svg = render_svg(paced)
+
+    if args.output_dir:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        (args.output_dir / CAST_PATH.name).write_bytes(cast)
+        (args.output_dir / SVG_PATH.name).write_bytes(svg)
 
     if args.check:
         stale = [

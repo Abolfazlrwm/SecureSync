@@ -140,4 +140,12 @@ jobs:
       # bytes against the committed assets, so a change to the demo
       # script without a re-record fails CI instead of letting the page
       # quietly show output the script no longer produces.
-      - run: python scripts/render_demo_assets.py --check
+      - run: python scripts/render_demo_assets.py --check --output-dir build/demo-capture
+      - name: Retain the real recording for diagnosing drift
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fresh-demo-assets
+          path: build/demo-capture/
+          if-no-files-found: ignore
+          retention-days: 3

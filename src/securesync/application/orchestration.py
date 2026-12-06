@@ -167,6 +167,7 @@ class SyncOrchestrator:
         self._stats = SyncStats()
         self._active_peers: set[str] = set()
         self._sync_task: asyncio.Task[None] | None = None
+        self._stop_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
 
     @property
@@ -224,15 +225,22 @@ class SyncOrchestrator:
         self._sync_task = asyncio.create_task(self._run_sync_loop())
         logger.info("orchestrator_started")
 
-    async def stop(self) -> None:
-        """Stop the synchronization engine gracefully, including peer discovery."""
+    def request_stop(self) -> None:
+        """Wake the daemon's wait loop; teardown is owned by its resource stack."""
         self._stop_event.set()
-        if self._sync_task:
-            await self._sync_task
-        if self._discovery_enabled:
-            await self._discovery_use_case.stop()
-        self._state = SyncState.IDLE
-        logger.info("orchestrator_stopped")
+
+    async def stop(self) -> None:
+        """Stop discovery and drain the loop once, even with competing callers."""
+        self.request_stop()
+        async with self._stop_lock:
+            if self._state == SyncState.IDLE:
+                return
+            if self._sync_task:
+                await self._sync_task
+            if self._discovery_enabled:
+                await self._discovery_use_case.stop()
+            self._state = SyncState.IDLE
+            logger.info("orchestrator_stopped")
 
     async def wait_until_stopped(self) -> None:
         """Block until :meth:`stop` has been called and processed.

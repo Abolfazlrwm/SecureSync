@@ -159,11 +159,14 @@ securesync config
 securesync peers
 
 # Inspect this device's sync state (files, storage, network settings)
-securesync status
+securesync status -c ~/.securesync/config.yaml
+
+# Confirm that the config, private state and chunk cache are outside the shared tree
+securesync check-storage -c ~/.securesync/config.yaml
 
 # Start the sync daemon: discovers peers over mDNS, watches the sync
 # directory, and syncs files the moment they change or a peer appears
-securesync daemon
+securesync daemon -c ~/.securesync/config.yaml
 ```
 
 To push a specific file to a peer right now, without waiting for the
@@ -171,13 +174,13 @@ daemon's discovery loop (the peer's port is the `network.port` from
 its `config.yaml`):
 
 ```bash
-securesync sync path/to/file.txt --peer 192.168.1.20:22000
+securesync sync -c ~/.securesync/config.yaml path/to/file.txt --peer 192.168.1.20:22000
 ```
 
 To pull a file from a peer:
 
 ```bash
-securesync pull path/to/file.txt --peer 192.168.1.20:22000
+securesync pull -c ~/.securesync/config.yaml path/to/file.txt --peer 192.168.1.20:22000
 ```
 
 After replacing a device or rotating keys, reset trust for it:
@@ -206,7 +209,7 @@ The main sections are `storage` (sync directory, database path, chunk size),
 - [docs/deployment.md](docs/deployment.md) — Docker, docker-compose, systemd
 - [docs/troubleshooting.md](docs/troubleshooting.md) — symptoms and fixes
 - [docs/development.md](docs/development.md) — local setup, testing conventions
-- [docs/adr/](docs/adr/) — all 32 architecture decision records
+- [docs/adr/](docs/adr/) — architecture decision records
 - [CHANGELOG.md](CHANGELOG.md) — what changed in each release
 
 ## Benchmarks

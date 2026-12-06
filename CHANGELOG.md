@@ -5,6 +5,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Storage and deployment hardening
+
+- `check-storage` validates sync/state separation without writing files or
+  opening sockets. The daemon and explicit commands use the same check and
+  honor the configured manifest cache. See the configuration guide before
+  upgrading a deployment with a non-default cache path.
+- `init` preserves existing config. New devices have distinct persistent IDs;
+  explicit sync and daemon mode agree when no name is configured. An explicit
+  `peers --config` no longer falls back to an unrelated trust store.
+- Key files are created exclusively; an incomplete or mismatched keypair
+  stops startup rather than silently changing device identity.
+- SQLite file/chunk updates are atomic. Explicit rollback works and concurrent
+  saves cannot mix chunk generations. Listing reads a single ordered snapshot
+  using an additive `(file_path, chunk_index)` index; no data migration required.
+- Partial daemon startup now unwinds workers, listeners and stores. Compose
+  launches the daemon and persists each peer's private state separately.
+- The publish workflow verifies the SBOM together with the distributions but
+  passes only the wheel and sdist to PyPI. Demo CI retains fresh recordings when
+  the comparison fails, and container CI checks startup and state isolation.
+
 ### Added
 
 - The demo page now shows content-defined chunking doing its job, not

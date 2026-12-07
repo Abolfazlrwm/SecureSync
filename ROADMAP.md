@@ -50,7 +50,7 @@
   trust-on-first-use pinning, handshake rate limiting, and a signed
   handshake payload that also exchanges the transfer and manifest ports.
 - **Conflict resolution** - version vectors for causal tracking, conflict
-  detection, and pluggable merge strategies (last-writer-wins today).
+  detection, and pluggable merge strategies (preserve both copies by default).
 - **Metadata** - SQLite-backed store for files, chunks, and version
   history, plus JSON manifests as the chunk cache.
 - **Continuous sync** - the daemon watches its sync directory: a file

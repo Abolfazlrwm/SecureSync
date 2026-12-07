@@ -10,7 +10,6 @@ purposes.
 
 from __future__ import annotations
 
-import contextlib
 import os
 from pathlib import Path
 
@@ -18,6 +17,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from securesync.domain.identity import IdentityKeyPair, IdentityProvider
+from securesync.domain.identity_exceptions import IdentityError
 
 
 class Ed25519IdentityProvider(IdentityProvider):
@@ -40,28 +40,38 @@ class Ed25519IdentityProvider(IdentityProvider):
         Returns:
             The (possibly newly created) `IdentityKeyPair`.
         """
-        if self._private_key_path.exists() and self._public_key_path.exists():
-            return IdentityKeyPair(
-                private_key=self._private_key_path.read_bytes(),
-                public_key=self._public_key_path.read_bytes(),
-            )
+        has_private = self._private_key_path.exists()
+        has_public = self._public_key_path.exists()
+        if has_private != has_public:
+            raise IdentityError("Incomplete device identity; restore the matching pair from backup")
+        if has_private:
+            raw = self._private_key_path.read_bytes()
+            public = self._public_key_path.read_bytes()
+            try:
+                expected = Ed25519PrivateKey.from_private_bytes(raw).public_key().public_bytes_raw()
+            except ValueError as exc:
+                raise IdentityError("Invalid device identity; restore from backup") from exc
+            if public != expected:
+                raise IdentityError("Device identity files do not match; restore from backup")
+            return IdentityKeyPair(private_key=raw, public_key=public)
 
-        private_key = Ed25519PrivateKey.generate()
-        public_key = private_key.public_key()
-        keypair = IdentityKeyPair(
-            private_key=private_key.private_bytes_raw(),
-            public_key=public_key.public_bytes_raw(),
-        )
-        self._persist(keypair)
-        return keypair
-
-    def _persist(self, keypair: IdentityKeyPair) -> None:
-        """Write the keypair to disk, restricting the private key to owner-readable."""
+        key = Ed25519PrivateKey.generate()
+        keypair = IdentityKeyPair(key.private_bytes_raw(), key.public_key().public_bytes_raw())
         self._private_key_path.parent.mkdir(parents=True, exist_ok=True)
-        self._private_key_path.write_bytes(keypair.private_key)
-        with contextlib.suppress(PermissionError):
-            os.chmod(self._private_key_path, 0o600)
-        self._public_key_path.write_bytes(keypair.public_key)
+        # Never replace a key installed by another process. Apply POSIX permissions
+        # at creation, not in a later chmod. Windows relies on the directory ACL.
+        for path, data in (
+            (self._private_key_path, keypair.private_key),
+            (self._public_key_path, keypair.public_key),
+        ):
+            fd = os.open(
+                path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600
+            )
+            with os.fdopen(fd, "wb") as destination:
+                destination.write(data)
+                destination.flush()
+                os.fsync(destination.fileno())
+        return keypair
 
     def sign(self, private_key: bytes, message: bytes) -> bytes:
         """Sign `message` with `private_key`.

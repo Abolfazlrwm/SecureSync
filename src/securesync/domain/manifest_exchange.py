@@ -114,6 +114,12 @@ class ManifestWithVersion:
     version: VersionVector | None
     partial: PartialInventory | None = None
     layout_acknowledged: bool = False
+    # False for the synthetic baseline used to report parked push progress.
+    # A pull must never install that inventory as a real zero-byte file.
+    committed: bool = True
+    # Negotiated only for an accepted zero-byte layout; old receivers may
+    # seed their partial and would not safely truncate a non-empty file.
+    empty_push_accepted: bool = False
 
 
 @dataclass(frozen=True, slots=True)

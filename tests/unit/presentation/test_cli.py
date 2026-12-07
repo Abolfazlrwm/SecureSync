@@ -132,6 +132,11 @@ class TestPeersCommand:
         assert "stranger" not in result.stdout
 
     def test_explicit_config_flag_selects_that_store(self, _fake_home: Path) -> None:
+        home = _fake_home / ".securesync"
+        home.mkdir()
+        (home / "config.yaml").write_text(
+            yaml.safe_dump({"storage": {"database_path": "decoy/db"}})
+        )
         device_dir = _fake_home / "other-device"
         device_dir.mkdir()
         (device_dir / "config.yaml").write_text(
@@ -150,6 +155,12 @@ class TestPeersCommand:
 
         assert result.exit_code == 0
         assert "laptop: abababab..." in result.stdout
+
+
+def test_missing_explicit_peer_config_does_not_fall_back() -> None:
+    result = runner.invoke(app, ["peers", "-c", "no-such-config.yaml"])
+    assert result.exit_code == 1
+    assert "no-such-config.yaml" in result.output
 
 
 class TestSyncCommand:
@@ -268,14 +279,23 @@ class TestInitCommand:
         assert "Fingerprint:" in result.stdout
 
         written = yaml.safe_load((target / "config.yaml").read_text())
-        assert written["device_id"] == "auto"
+        from hashlib import sha256
+
+        assert (
+            written["device_id"]
+            == sha256((target / "identity.public").read_bytes()).hexdigest()[:32]
+        )
         assert written["network"]["port"] == 8080
 
     def test_init_is_idempotent_and_reuses_identity(self, tmp_path: Path) -> None:
         target = tmp_path / "device-storage"
 
         first = runner.invoke(app, ["init", "--storage-dir", str(target)])
+        config = target / "config.yaml"
+        custom = b"# Managed by the operator\ndevice_id: custom-node\n"
+        config.write_bytes(custom)
         second = runner.invoke(app, ["init", "--storage-dir", str(target)])
+        assert config.read_bytes() == custom
 
         assert first.exit_code == 0
         assert second.exit_code == 0
@@ -668,3 +688,83 @@ class TestStatusCommand:
         assert result.exit_code == 0
         assert "discovery: enabled" in result.stdout
         assert "bandwidth limit: none (line speed)" in result.stdout
+
+
+@pytest.mark.parametrize("safe", [True, False])
+def test_check_storage_does_not_initialize_device(tmp_path: Path, safe: bool) -> None:
+    sync = tmp_path / "sync"
+    state = tmp_path / "state" if safe else sync
+    config = tmp_path / "custom.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {"storage": {"sync_directory": str(sync), "database_path": str(state / "db")}}
+        )
+    )
+    result = runner.invoke(app, ["check-storage", "-c", str(config)])
+    assert result.exit_code == (0 if safe else 1)
+    assert list(tmp_path.iterdir()) == [config]
+
+
+class TestVerifyCommand:
+    @staticmethod
+    def config(tmp_path: Path) -> tuple[Path, Path]:
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        db = tmp_path / "state" / "metadata.db"
+        (tmp_path / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "storage": {
+                        "sync_directory": str(shared),
+                        "database_path": str(db),
+                        "chunk_repository_path": str(tmp_path / "cache"),
+                    }
+                }
+            )
+        )
+        return shared, db
+
+    def test_batch_json_checks_every_path_without_opening_a_database(self, tmp_path: Path) -> None:
+        from securesync.domain.chunk import ChunkCollection
+        from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
+
+        shared, db = self.config(tmp_path)
+        empty = shared / "empty"
+        empty.touch()
+        FileChunkRepository(tmp_path / "cache").save(ChunkCollection(empty, 4, 0, ()))
+        result = runner.invoke(app, ["verify", "unknown", "empty", "--json"])
+        assert result.exit_code == 1
+        payload = json.loads(result.stdout)
+        assert (payload["schema_version"], payload["total"], payload["verified"]) == (1, 2, 1)
+        assert [r["status"] for r in payload["results"]] == ["untracked", "verified"]
+        result = runner.invoke(app, ["verify", "empty"])
+        assert result.exit_code == 0 and "1/1 verified" in result.stdout
+        assert not db.parent.exists()
+
+    def test_all_reads_only_live_paths_and_does_not_create_a_missing_db(
+        self, tmp_path: Path
+    ) -> None:
+        import sqlite3
+        from contextlib import closing
+
+        _, db = self.config(tmp_path)
+        result = runner.invoke(app, ["verify", "--all", "--json"])
+        assert result.exit_code == 2 and not db.exists()
+        db.parent.mkdir()
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("CREATE TABLE files(file_path TEXT PRIMARY KEY, is_deleted INTEGER)")
+            conn.executemany("INSERT INTO files VALUES (?,?)", [("z", 0), ("gone", 1), ("a", 0)])
+            conn.commit()
+        before = db.read_bytes(), db.stat().st_mtime_ns
+        result = runner.invoke(app, ["verify", "--all", "--json"])
+        assert result.exit_code == 1
+        assert [r["path"] for r in json.loads(result.stdout)["results"]] == ["a", "z"]
+        assert (db.read_bytes(), db.stat().st_mtime_ns) == before
+        assert not (tmp_path / "cache").exists()
+
+    @pytest.mark.parametrize("arguments", [[], ["--all", "file"]])
+    def test_requires_exactly_one_selection_mode(self, tmp_path: Path, arguments) -> None:
+        self.config(tmp_path)
+        result = runner.invoke(app, ["verify", *arguments])
+        assert result.exit_code == 2
+        assert "Specify paths or --all" in result.output

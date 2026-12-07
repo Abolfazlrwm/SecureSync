@@ -8,8 +8,7 @@ for a single file and returns one of four outcomes:
 - ``PULL`` — the remote version is strictly newer than the local;
   pull their chunks down.
 - ``CONFLICT`` — the versions are concurrent (neither is an ancestor
-  of the other); callers should run a merge strategy (currently
-  Last Writer Wins via `LastWriterWinsStrategy`).
+  of the other); preserve both copies unless an explicit merge policy is supplied.
 - ``NOOP`` — neither side has anything newer than the other (vectors
   are equal, or both empty); no transfer is needed.
 
@@ -28,7 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum, unique
 
-from securesync.domain.chunk import ChunkCollection
+from securesync.domain.chunk import ChunkCollection, collection_fingerprint
 from securesync.domain.conflict import VersionVector
 
 
@@ -122,23 +121,20 @@ class SyncDirectionResolver:
                 f"local version {local_version.counters} is newer than "
                 f"remote {remote_version.counters}",
             )
-        # Versions are equal: fall through to content-hash diff to
-        # catch the edge case where two peers independently edited
-        # the same logical version (rare but possible if one side
-        # rewrote its metadata without incrementing its counter).
-        decision = self._diff_content_hashes(local_collection, remote_collection)
-        if decision.direction is SyncDirection.CONFLICT:
-            # Equal versions but different content is the most
-            # dangerous case: the version vector lies about causality.
-            # Treat as CONFLICT (Last Writer Wins will pick one) so
-            # the caller doesn't silently overwrite.
-            return decision
-        if decision.direction is SyncDirection.NOOP:
-            return SyncDirectionDecision(
-                SyncDirection.NOOP,
-                f"versions equal ({local_version.counters}) and content matches",
+        if local_version.is_concurrent(remote_version):
+            return SyncDirectionDecision(SyncDirection.CONFLICT, "versions are concurrent")
+        if (
+            local_collection is not None
+            and remote_collection is not None
+            and (
+                collection_fingerprint(local_collection)
+                != collection_fingerprint(remote_collection)
             )
-        return decision
+        ):
+            return SyncDirectionDecision(
+                SyncDirection.CONFLICT, "equal versions, different layouts"
+            )
+        return self._diff_content_hashes(local_collection, remote_collection)
 
     def _resolve_without_versions(
         self,
@@ -195,4 +191,15 @@ class SyncDirectionResolver:
             return SyncDirectionDecision(SyncDirection.PUSH, "local has chunks remote doesn't")
         if remote_only:
             return SyncDirectionDecision(SyncDirection.PULL, "remote has chunks local doesn't")
-        return SyncDirectionDecision(SyncDirection.NOOP, "chunk sets are equal")
+        if (
+            local_collection is not None
+            and remote_collection is not None
+            and (
+                collection_fingerprint(local_collection)
+                != collection_fingerprint(remote_collection)
+            )
+        ):
+            return SyncDirectionDecision(
+                SyncDirection.CONFLICT, "same chunk set, different layouts"
+            )
+        return SyncDirectionDecision(SyncDirection.NOOP, "chunk layouts match")

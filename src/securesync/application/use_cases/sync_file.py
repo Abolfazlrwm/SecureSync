@@ -19,10 +19,8 @@ direction it means removes the ambiguity entirely.
 `sync` is the higher-level entry point: it consults
 :class:`~securesync.domain.sync_direction.SyncDirectionResolver` and
 then dispatches to `push` / `pull` / `noop` / `conflict` handling
-automatically — using the `VersionVector` the peer's manifest
-response now carries. Conflict falls back to
-:class:`~securesync.application.use_cases.conflict_resolution.LastWriterWinsStrategy`
-rather than crashing. See
+automatically using version vectors. An unresolved conflict preserves both copies
+unless the caller provides an explicit merge policy. See
 ``docs/adr/0024-version-aware-sync-direction.md``.
 """
 
@@ -30,7 +28,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
@@ -40,9 +39,8 @@ import structlog
 from securesync.application.received_file_registry import RecentlyReceivedFiles
 from securesync.application.use_cases.calculate_chunk_hashes import CalculateChunkHashesUseCase
 from securesync.application.use_cases.chunk_file import ChunkFileUseCase
-from securesync.application.use_cases.conflict_resolution import LastWriterWinsStrategy
 from securesync.application.use_cases.transfer_chunks import UploadChunksUseCase
-from securesync.domain.chunk import Chunk, ChunkCollection, collection_fingerprint
+from securesync.domain.chunk import Chunk, ChunkCollection, ChunkMetadata, collection_fingerprint
 from securesync.domain.chunk_exceptions import ChunkSourceAccessError, ChunkSourceNotFoundError
 from securesync.domain.chunking import ChunkHasher, ChunkingStrategy, ChunkRepository
 from securesync.domain.conflict import MergeStrategy, VersionVector
@@ -77,6 +75,28 @@ class SyncFileResult:
 
     transferred_count: int
     direction: str | None = None
+    remote_found: bool = True
+    source_version: VersionVector | None = None
+
+
+def _file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
+    """Snapshot identity and change markers; absence is distinct from an empty file."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+async def _disk_step[T, **P](operation: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """Do not unlink a staged file while a cancelled task's worker is still using it."""
+    worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await worker
+        raise
 
 
 class SyncFileUseCase:
@@ -235,9 +255,24 @@ class SyncFileUseCase:
                 peer_id=peer.device_id,
                 relative_path=relative_path,
             )
+        if (
+            peer_collection is not None
+            and peer_collection.total_size > current.total_size
+            and not layout_acknowledged
+        ):
+            raise ChunkEngineError("Peer cannot safely truncate this file without layout support")
         planned = upload_plan.chunks_to_transfer
+        if (
+            not planned
+            and current.chunks
+            and peer_collection is not None
+            and layout_acknowledged
+            and collection_fingerprint(peer_collection) != fingerprint
+        ):
+            # All bytes are held, but the layout changed. One real frame wakes
+            # the receiver so it can assemble, verify and commit the new image.
+            planned = (min(current.chunks, key=lambda chunk: chunk.size),)
         transferable = [m for m in planned if m.index not in resume_indices]
-        skip_indices = resume_indices
         if resume_indices and not transferable and planned:
             # The inventory claims to cover everything the plan needs.
             # With consistent state this cannot happen (an assembly
@@ -253,18 +288,35 @@ class SyncFileUseCase:
                 action="sending_unfiltered",
             )
             transferable = list(planned)
-            # The fallback ignores the inventory entirely — filtering
-            # by it again here would silently send zero chunks.
-            skip_indices = frozenset()
-        if transferable:
-            needed_hashes = {
-                metadata.chunk_hash.digest for metadata in transferable if metadata.chunk_hash
-            }
+        needs_empty_commit = not current.chunks and (
+            peer_mv is None or not peer_mv.committed or peer_mv.collection.total_size != 0
+        )
+        if needs_empty_commit:
+            if peer_mv is None or not peer_mv.empty_push_accepted:
+                raise ChunkEngineError(
+                    "Peer does not support pushing an empty file; upgrade the peer"
+                )
+
+            # A zero-byte file has no content chunks. One authenticated, hashed
+            # empty frame initiates the usual receiver commit/tombstone checks.
+            async def empty_frame() -> AsyncIterator[Chunk]:
+                metadata = ChunkMetadata("empty-file", 0, 0, 0, self._hasher.hash(b""))
+                yield Chunk(metadata, b"")
+
             await self._upload_use_case.execute(
                 peer,
-                self._filter_chunks_to_upload(
-                    source_path, strategy, needed_hashes, skip_indices=skip_indices
-                ),
+                empty_frame(),
+                relative_path=relative_path,
+                total_chunks=1,
+                version_vector=local_version,
+                manifest_fingerprint=fingerprint,
+                push_id=uuid.uuid4().hex,
+            )
+        elif transferable:
+            positions = {metadata.index: metadata for metadata in transferable}
+            await self._upload_use_case.execute(
+                peer,
+                self._filter_chunks_to_upload(source_path, strategy, positions),
                 relative_path=relative_path,
                 # The count of chunks actually being sent *in this
                 # attempt* — the plan minus what the peer's parked
@@ -272,7 +324,7 @@ class SyncFileUseCase:
                 # resumed transfer only retransmits what is missing;
                 # the receiving side finalizes on this declared count
                 # (see ReceivePushedFilesUseCase / ADR-0026/0032).
-                total_chunks=len(needed_hashes),
+                total_chunks=len(positions),
                 version_vector=local_version,
                 manifest_fingerprint=fingerprint,
                 push_id=uuid.uuid4().hex,
@@ -315,10 +367,12 @@ class SyncFileUseCase:
             if the peer doesn't have this file at all.
         """
         source_path = sync_root / relative_path
+        original = _file_stamp(source_path)
         current = await self._local_manifest_or_empty(source_path, strategy, chunk_size)
-        peer_manifest = await self._normalized_peer_manifest(peer, relative_path, source_path)
-        if peer_manifest is None:
-            return SyncFileResult(transferred_count=0)
+        peer_mv = await self._manifest_exchange.request_manifest(peer, relative_path)
+        if peer_mv is None or not peer_mv.committed:
+            return SyncFileResult(transferred_count=0, remote_found=False)
+        peer_manifest = replace(peer_mv.collection, source_path=source_path)
 
         # ADR-0034: hash-only matching, plus placement. This device
         # holds the peer's complete manifest, so every chunk the plan
@@ -335,9 +389,10 @@ class SyncFileUseCase:
         # even though nothing crosses the wire.
         needs_relayout = (
             collection_fingerprint(current) != collection_fingerprint(peer_manifest)
-            and current.chunk_count > 0
-            and peer_manifest.chunk_count > 0
+            or original is None
         )
+        if _file_stamp(source_path) != original:
+            raise ChunkSourceAccessError(f"Local file changed during pull: {relative_path!r}")
         if download_plan.transfer_count == 0 and not needs_relayout:
             await asyncio.to_thread(self._chunk_repository.save, current)
             logger.info(
@@ -346,98 +401,89 @@ class SyncFileUseCase:
                 relative_path=relative_path,
                 transferred_count=0,
             )
-            return SyncFileResult(transferred_count=0)
+            return SyncFileResult(transferred_count=0, source_version=peer_mv.version)
 
-        # Record BEFORE the first byte is written: the watcher can
-        # outrun the bookkeeping below, and its suppression must
-        # already be in place by the time the file changes on disk.
-        if self._received_files is not None:
-            self._received_files.record(relative_path)
-
-        # Assemble into temporary scratch files — never into the live
-        # file: an interrupted or failed pull must leave the old version
-        # intact, the same guarantee pushes already get from their
-        # receiver (ADR-0026). Arriving chunks go into an unseeded
-        # scratch; held content is placed straight from the read-only
-        # local file at its baseline offsets, because writing arrivals
-        # into a seeded scratch would destroy the baseline regions the
-        # placement pass reads.
-        scratch = await asyncio.to_thread(
-            self._file_reconstructor.begin_partial, source_path, seed=False
-        )
         local_offsets: dict[str, int] = {}
         for held in current.chunks:
             if held.chunk_hash is not None:
                 local_offsets.setdefault(held.chunk_hash.digest, held.offset)
         received: set[int] = set()
-        try:
-            if download_plan.transfer_count > 0:
-                hashes = [
-                    metadata.chunk_hash.digest
-                    for metadata in download_plan.chunks_to_transfer
-                    if metadata.chunk_hash is not None
-                ]
-                async for chunk in self._manifest_exchange.request_chunks(
-                    peer, relative_path, hashes
-                ):
-                    await asyncio.to_thread(
-                        self._file_reconstructor.write_chunk_at_offset, scratch, chunk
-                    )
-                    received.add(chunk.metadata.index)
+        with ExitStack() as cleanup:
+            scratch = self._file_reconstructor.begin_partial(source_path, seed=False)
+            cleanup.callback(self._file_reconstructor.abort_partial, scratch)
+            try:
+                if download_plan.transfer_count > 0:
+                    hashes = [
+                        metadata.chunk_hash.digest
+                        for metadata in download_plan.chunks_to_transfer
+                        if metadata.chunk_hash is not None
+                    ]
+                    async for chunk in self._manifest_exchange.request_chunks(
+                        peer, relative_path, hashes
+                    ):
+                        await _disk_step(
+                            self._file_reconstructor.write_chunk_at_offset, scratch, chunk
+                        )
+                        received.add(chunk.metadata.index)
 
-            # Place every chunk the plan reused: same digest, position
-            # the peer's layout assigns it, bytes from the local copy.
-            # A reused chunk whose bytes this device cannot produce
-            # means the local baseline didn't actually hold it — a
-            # plan/manifest mismatch — so the pull fails closed rather
-            # than committing a hole.
-            moves: list[ByteMove] = []
-            for entry in peer_manifest.chunks:
-                if entry.index in received:
+                # Place every chunk the plan reused: same digest, position
+                # the peer's layout assigns it, bytes from the local copy.
+                # A reused chunk whose bytes this device cannot produce
+                # means the local baseline didn't actually hold it — a
+                # plan/manifest mismatch — so the pull fails closed rather
+                # than committing a hole.
+                moves: list[ByteMove] = []
+                for entry in peer_manifest.chunks:
+                    if entry.index in received:
+                        moves.append(
+                            ByteMove(
+                                source_index=0,
+                                source_offset=entry.offset,
+                                destination_offset=entry.offset,
+                                size=entry.size,
+                            )
+                        )
+                        continue
+                    digest = entry.chunk_hash.digest if entry.chunk_hash is not None else None
+                    source_offset = local_offsets.get(digest) if digest is not None else None
+                    if source_offset is None:
+                        raise ChunkEngineError(
+                            f"pull plan reuses chunk {entry.index} of {relative_path!r} "
+                            "whose bytes are not held locally; refusing to assemble a hole"
+                        )
                     moves.append(
                         ByteMove(
-                            source_index=0,
-                            source_offset=entry.offset,
+                            source_index=1,
+                            source_offset=source_offset,
                             destination_offset=entry.offset,
                             size=entry.size,
                         )
                     )
-                    continue
-                digest = entry.chunk_hash.digest if entry.chunk_hash is not None else None
-                source_offset = local_offsets.get(digest) if digest is not None else None
-                if source_offset is None:
-                    raise ChunkEngineError(
-                        f"pull plan reuses chunk {entry.index} of {relative_path!r} "
-                        "whose bytes are not held locally; refusing to assemble a hole"
+
+                def prepare_image() -> Path:
+                    image = self._file_reconstructor.assemble_image(
+                        [scratch, source_path], moves, total_size=peer_manifest.total_size
                     )
-                moves.append(
-                    ByteMove(
-                        source_index=1,
-                        source_offset=source_offset,
-                        destination_offset=entry.offset,
-                        size=entry.size,
-                    )
+                    cleanup.callback(self._file_reconstructor.abort_partial, image)
+                    return image
+
+                image = await _disk_step(prepare_image)
+            except (ChunkEngineError, OSError) as exc:
+                raise ChunkSourceAccessError(
+                    f"failed to pull {relative_path!r} from {peer.device_id}: {exc}"
+                ) from exc
+            if not await _disk_step(self._verify_pulled_image, image, peer_manifest):
+                raise ChunkEngineError(
+                    f"pulled image for {relative_path!r} does not match the peer's "
+                    "declared digests; refusing to commit"
                 )
-            image = await asyncio.to_thread(
-                self._file_reconstructor.assemble_image,
-                [scratch, source_path],
-                moves,
-                total_size=peer_manifest.total_size,
-            )
-        except (ChunkEngineError, OSError) as exc:
-            self._file_reconstructor.abort_partial(scratch)
-            raise ChunkSourceAccessError(
-                f"failed to pull {relative_path!r} from {peer.device_id}: {exc}"
-            ) from exc
-        if not self._verify_pulled_image(image, peer_manifest):
-            self._file_reconstructor.abort_partial(image)
-            self._file_reconstructor.abort_partial(scratch)
-            raise ChunkEngineError(
-                f"pulled image for {relative_path!r} does not match the peer's "
-                "declared digests; refusing to commit"
-            )
-        await asyncio.to_thread(self._file_reconstructor.commit_partial, source_path, image)
-        self._file_reconstructor.abort_partial(scratch)
+            if _file_stamp(source_path) != original:
+                raise ChunkSourceAccessError(f"Local file changed during pull: {relative_path!r}")
+            # Suppress the event for our atomic rename, not unrelated user edits
+            # made while the download is in progress.
+            if self._received_files is not None:
+                self._received_files.record(relative_path)
+            self._file_reconstructor.commit_partial(source_path, image)
         transferred_count = len(received)
 
         final_manifest = await self._calculate_hashes_use_case.build_manifest(
@@ -458,7 +504,7 @@ class SyncFileUseCase:
             relative_path=relative_path,
             transferred_count=transferred_count,
         )
-        return SyncFileResult(transferred_count=transferred_count)
+        return SyncFileResult(transferred_count=transferred_count, source_version=peer_mv.version)
 
     async def sync(
         self,
@@ -472,34 +518,10 @@ class SyncFileUseCase:
     ) -> SyncFileResult:
         """Decide direction, then push / pull / noop / conflict-handle accordingly.
 
-        Consults `SyncDirectionResolver` using the local
-        + peer `VersionVector` and the two manifests. On CONFLICT,
-        falls back to `LastWriterWinsStrategy` — choosing
-        "remote wins" pulls the peer's version; choosing "local
-        wins" no-ops. `merge_strategy` lets a caller inject a
-        different policy; default is `LastWriterWinsStrategy()`.
-
-        If ``merge_strategy`` is ``None`` a default
-        :class:`~securesync.application.use_cases.conflict_resolution.LastWriterWinsStrategy`
-        is used automatically (no None-check needed inside the method).
-
-        Args:
-            peer: The peer to sync with.
-            sync_root: This device's local sync directory.
-            relative_path: The file to sync, relative to `sync_root`.
-            strategy: Decides where each chunk boundary falls.
-            chunk_size: Recorded on manifests built during this sync.
-            merge_strategy: Optional pluggable conflict policy. If
-                ``None`` (default),
-                :class:`~securesync.application.use_cases.conflict_resolution.LastWriterWinsStrategy`
-                is used automatically.
-
-        Returns:
-            A `SyncFileResult` with `direction` populated (push/pull/noop).
+        Compare causal versions before transferring content. A conflict preserves
+        both copies unless the caller supplies an explicit merge strategy;
+        detection timestamps are not a reliable clock for edits on other devices.
         """
-        if merge_strategy is None:
-            merge_strategy = LastWriterWinsStrategy()
-
         source_path = sync_root / relative_path
         local_collection = await self._local_manifest_or_empty(source_path, strategy, chunk_size)
         local_version = (
@@ -509,9 +531,9 @@ class SyncFileUseCase:
         )
 
         peer_mv = await self._request_peer_manifest_with_version(peer, relative_path)
-        if peer_mv is None:
+        if peer_mv is None or not peer_mv.committed:
             # Peer doesn't have it at all — only meaningful if we do.
-            if local_collection.chunk_count > 0:
+            if source_path.is_file():
                 logger.info(
                     "file_pushed_no_peer_manifest",
                     peer_id=peer.device_id,
@@ -521,6 +543,13 @@ class SyncFileUseCase:
                     peer, sync_root, relative_path, strategy, chunk_size=chunk_size
                 )
             return SyncFileResult(transferred_count=0, direction=SyncDirection.NOOP.value)
+
+        if (
+            local_version is None
+            and not source_path.exists()
+            and peer_mv.collection.total_size == 0
+        ):
+            return await self.pull(peer, sync_root, relative_path, strategy, chunk_size=chunk_size)
 
         decision: SyncDirectionDecision = self._direction_resolver.resolve(
             local_collection=local_collection,
@@ -543,7 +572,16 @@ class SyncFileUseCase:
         if decision.direction is SyncDirection.NOOP:
             return SyncFileResult(transferred_count=0, direction=SyncDirection.NOOP.value)
 
-        # CONFLICT — defer to the merge strategy.
+        if merge_strategy is None:
+            logger.warning(
+                "file_conflict_preserved",
+                peer_id=peer.device_id,
+                relative_path=relative_path,
+                reason=decision.reason,
+            )
+            return SyncFileResult(transferred_count=0, direction=SyncDirection.CONFLICT.value)
+
+        # Only an explicit policy may choose a winner.
         from securesync.domain.conflict import ConflictMetadata, ConflictType
 
         local_conflict = ConflictMetadata(
@@ -600,15 +638,6 @@ class SyncFileUseCase:
                 source_path=source_path, chunk_size=chunk_size, total_size=0, chunks=()
             )
 
-    async def _normalized_peer_manifest(
-        self, peer: Peer, relative_path: str, source_path: Path
-    ) -> ChunkCollection | None:
-        """Request the peer's manifest, with its path normalized to this device's own."""
-        peer_mv = await self._manifest_exchange.request_manifest(peer, relative_path)
-        if peer_mv is None:
-            return None
-        return replace(peer_mv.collection, source_path=source_path)
-
     @staticmethod
     def _resume_indices(
         peer_manifest: ManifestWithVersion | None, fingerprint: str
@@ -634,46 +663,40 @@ class SyncFileUseCase:
         digest the peer declared. A pull that cannot prove itself
         refuses to commit instead of writing a subtly wrong file.
         """
-        for entry in peer_manifest.chunks:
-            declared = entry.chunk_hash
-            if declared is None:
-                return False
-            try:
-                with image.open("rb") as file:
-                    file.seek(entry.offset)
-                    data = file.read(entry.size)
-            except OSError:
-                return False
-            if len(data) != entry.size:
-                return False
-            if self._hasher.hash(data).digest != declared.digest:
-                return False
-        return True
+        try:
+            with image.open("rb") as stream:
+                for entry in peer_manifest.chunks:
+                    if entry.chunk_hash is None or stream.tell() != entry.offset:
+                        return False
+                    data = stream.read(entry.size)
+                    if len(data) != entry.size or self._hasher.hash(data) != entry.chunk_hash:
+                        return False
+                return stream.tell() == peer_manifest.total_size and not stream.read(1)
+        except OSError:
+            return False
 
     async def _filter_chunks_to_upload(
         self,
         source_path: Path,
         strategy: ChunkingStrategy,
-        needed_hashes: set[str],
-        *,
-        skip_indices: frozenset[int] = frozenset(),
+        positions: dict[int, ChunkMetadata],
     ) -> AsyncIterator[Chunk]:
-        """Stream the local file's chunks, yielding only the ones the peer needs.
-
-        A chunk is skipped when its content is not needed (the peer's
-        baseline already covers the hash) or when its *index* sits in
-        the peer's parked partial (ADR-0032) — both mean the receiver
-        has those bytes; the second guard exists because identical
-        content can occupy several indices, and only the parked ones
-        are already delivered.
-        """
+        """Send planned positions, not all occurrences of a requested digest."""
+        remaining = positions.copy()
         async for chunk in self._chunk_file_use_case.execute(source_path, strategy):
-            chunk_hash = chunk.metadata.chunk_hash
-            if chunk_hash is None or chunk_hash.digest not in needed_hashes:
+            actual = chunk.metadata
+            expected = remaining.pop(actual.index, None)
+            if expected is None:
                 continue
-            if chunk.metadata.index in skip_indices:
-                continue
+            if (actual.offset, actual.size, actual.chunk_hash) != (
+                expected.offset,
+                expected.size,
+                expected.chunk_hash,
+            ):
+                raise ChunkSourceAccessError(f"File changed while preparing upload: {source_path}")
             yield chunk
+        if remaining:
+            raise ChunkSourceAccessError(f"File shortened while preparing upload: {source_path}")
 
 
 class LocalVersionProvider(Protocol):

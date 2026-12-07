@@ -7,6 +7,7 @@ Click-compatible).
 Usage:
     securesync config                    # Show current configuration
     securesync status [--files]          # This device's sync state
+    securesync verify FILES [--json]     # Compare local files with their recorded hashes
     securesync peers                     # List trusted peers
     securesync sync FILES --peer H:P     # Push files to a peer now
     securesync pull FILES --peer H:P     # Fetch files from a peer now
@@ -22,7 +23,7 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import structlog
 import typer
@@ -64,10 +65,91 @@ def config(
     typer.echo(json.dumps(redacted, indent=2, default=str))
 
 
+@app.command("check-storage")
+def check_storage(
+    config_path: str = typer.Option("config.yaml", "--config", "-c", help="Path to config file"),
+) -> None:
+    """Check sync/state separation without writing files or connecting to peers."""
+    from securesync.infrastructure.config.yaml_config_loader import YamlConfigLoader
+
+    try:
+        YamlConfigLoader.load_for_sync(config_path)
+    except (OSError, ValueError, TypeError) as exc:
+        typer.echo(f"Storage check failed: {exc}", err=True)
+        raise typer.Exit(1) from None
+    typer.echo("Storage layout OK: private state and chunk cache are outside the shared tree.")
+
+
+@app.command()
+def verify(
+    paths: Annotated[
+        list[str] | None, typer.Argument(help="Paths relative to the sync root")
+    ] = None,
+    all_files: bool = typer.Option(False, "--all", help="Check every tracked non-deleted file"),
+    config_path: str = typer.Option("config.yaml", "--config", "-c", help="Path to config file"),
+    as_json: bool = typer.Option(False, "--json", help="Emit a versioned JSON report"),
+) -> None:
+    """Check local file integrity without changing files, baselines or peer state."""
+    from contextlib import closing
+    from dataclasses import asdict
+
+    from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
+    from securesync.infrastructure.chunking.verify_local_file import verify_local_file
+    from securesync.infrastructure.config.yaml_config_loader import YamlConfigLoader
+
+    try:
+        storage = YamlConfigLoader.load_for_sync(config_path).storage
+    except (OSError, ValueError, TypeError, RuntimeError):
+        typer.echo("Cannot verify: configuration is unreadable or invalid.", err=True)
+        raise typer.Exit(2) from None
+    if bool(paths) == all_files:
+        typer.echo("Specify paths or --all, not both.", err=True)
+        raise typer.Exit(2)
+    if all_files:
+        try:
+            with closing(_open_read_only(Path(storage.database_path))) as db:
+                paths = [
+                    row[0]
+                    for row in db.execute(
+                        "SELECT file_path FROM files WHERE is_deleted = 0 ORDER BY file_path"
+                    )
+                ]
+        except sqlite3.Error:
+            typer.echo(
+                "Cannot verify --all: tracked-file index is missing or unreadable.", err=True
+            )
+            raise typer.Exit(2) from None
+    assert paths is not None
+    root = Path(storage.sync_directory)
+    repository = FileChunkRepository(Path(storage.chunk_repository_path))
+    results = [verify_local_file(root, name, repository) for name in paths]
+    verified = sum(result.status == "verified" for result in results)
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "total": len(results),
+                    "verified": verified,
+                    "results": [asdict(result) for result in results],
+                },
+                ensure_ascii=False,
+            )
+        )
+    else:
+        for result in results:
+            chunk = f" (chunk {result.chunk_index})" if result.chunk_index is not None else ""
+            quoted = json.dumps(result.path, ensure_ascii=False)
+            typer.echo(f"{result.status}: {quoted} — {result.detail}{chunk}")
+        typer.echo(f"{verified}/{len(results)} verified")
+    if verified != len(results):
+        raise typer.Exit(1)
+
+
 @app.command()
 def peers(
-    config_path: str = typer.Option(
-        "config.yaml",
+    config_path: str | None = typer.Option(
+        None,
         "--config",
         "-c",
         help="Config whose storage directory holds the trust store",
@@ -81,7 +163,11 @@ def peers(
     # which peers are online right now — discovery state lives inside
     # the running daemon process — so this is a trust listing, not a
     # liveness check.
-    trust_file = _trust_store_path(Path(config_path))
+    try:
+        trust_file = _trust_store_path(Path(config_path) if config_path is not None else None)
+    except (OSError, ValueError, TypeError) as exc:
+        typer.echo(f"Could not locate trust store: {exc}", err=True)
+        raise typer.Exit(1) from None
     if not trust_file.exists():
         typer.echo(f"No trust store at {trust_file}.")
         typer.echo("Trust is pinned automatically on the first successful")
@@ -98,34 +184,18 @@ def peers(
         typer.echo(f"  {device_id}: {key_hex[:8]}...")
 
 
-def _trust_store_path(config_path: Path) -> Path:
-    """Locate ``trusted_peers.json`` the way the daemon and sync write it.
+def _trust_store_path(config_path: Path | None) -> Path:
+    """An explicit config is authoritative; auto-discover only when omitted."""
+    from securesync.infrastructure.config.yaml_config_loader import YamlConfigLoader
 
-    The trust file lives next to the configured database (see
-    ``bootstrap`` and ``run_sync``, which both derive their storage
-    directory from ``storage.database_path``'s parent). A config in the
-    home directory or the current directory is consulted the same way
-    ``_load_config`` finds one; with no config at all, the home
-    directory default stands in.
-    """
-    home_config = Path.home() / ".securesync" / "config.yaml"
-    for candidate in (home_config, Path.cwd() / "config.yaml"):
-        if candidate.exists():
-            cfg = yaml.safe_load(candidate.read_text()) or {}
-            db_path = (cfg.get("storage") or {}).get("database_path")
-            if db_path:
-                storage_dir = Path(str(db_path)).expanduser().resolve().parent
-                return storage_dir / "trusted_peers.json"
-            break
-    # -c points at an explicit config: honor its storage section even
-    # when it is neither of the two auto-discovered locations.
-    if config_path.exists() and config_path not in (home_config, Path.cwd() / "config.yaml"):
-        cfg = yaml.safe_load(config_path.read_text()) or {}
-        db_path = (cfg.get("storage") or {}).get("database_path")
-        if db_path:
-            storage_dir = Path(str(db_path)).expanduser().resolve().parent
-            return storage_dir / "trusted_peers.json"
-    return Path.home() / ".securesync" / "trusted_peers.json"
+    home = Path.home() / ".securesync"
+    if config_path is None:
+        candidates = (home / "config.yaml", Path.cwd() / "config.yaml")
+        config_path = next((path for path in candidates if path.exists()), None)
+    if config_path is None:
+        return home / "trusted_peers.json"
+    config = YamlConfigLoader.load(str(config_path))
+    return Path(config.storage.database_path).resolve().parent / "trusted_peers.json"
 
 
 @app.command()
@@ -183,7 +253,7 @@ def init(
     keypair: IdentityKeyPair = identity_provider.load_or_create()
 
     config = {
-        "device_id": "auto",
+        "device_id": keypair.default_device_id,
         "profile": "production",
         "storage": {
             "sync_directory": str(resolved / "sync"),
@@ -202,10 +272,15 @@ def init(
     }
 
     config_path = resolved / "config.yaml"
-    config_path.write_text(yaml.dump(config, default_flow_style=False))
+    try:
+        with config_path.open("x", encoding="utf-8") as stream:
+            yaml.safe_dump(config, stream, default_flow_style=False)
+    except FileExistsError:
+        typer.echo(f"Existing config preserved: {config_path}")
+    else:
+        typer.echo(f"Config written to: {config_path}")
 
-    typer.echo(f"Identity generated and saved to: {resolved / 'identity.private'}")
-    typer.echo(f"Config written to: {config_path}")
+    typer.echo(f"Device identity: {resolved / 'identity.private'}")
     typer.echo(f"Fingerprint: {keypair.public_key.hex()[:16]}")
 
 
@@ -473,10 +548,10 @@ def status(
     device_id = cfg.get("device_id")
     sync_dir = Path(storage.get("sync_directory", "."))
     db_path = Path(storage.get("database_path", "metadata.db"))
-    chunk_dir = Path(storage.get("chunk_repository_path", "chunks"))
+    chunk_dir = Path(storage.get("chunk_repository_path", db_path.resolve().parent / "chunks"))
 
     typer.echo(f"SecureSync status (config: {config_path})")
-    typer.echo(f"  device_id: {device_id if device_id else '(unset — generated on first run)'}")
+    typer.echo(f"  device_id: {device_id if device_id else '(derived from device identity)'}")
     typer.echo(f"  sync directory: {sync_dir}")
 
     # Files

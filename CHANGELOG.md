@@ -5,6 +5,58 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Large-file pulls
+
+- Pulls can receive multiple authenticated chunk-data pages over one connection.
+  Content larger than the single-message limit no longer needs a larger frame
+  limit. Page generation observes socket backpressure; interrupted pulls keep
+  the existing destination. Older peers retain the original single-reply format.
+
+### Local integrity check
+
+- `securesync verify PATH...` compares files with their saved chunk layouts
+  without rehashing them into the cache or contacting peers. `--all` checks
+  the tracked live paths, `--json` emits a versioned report, and nonzero exit
+  codes distinguish findings from command/configuration errors.
+
+### Transfer correctness
+
+- Automatic sync preserves both copies when causal versions conflict or equal
+  versions disagree about byte layout. Look for `file_conflict_preserved` in
+  the daemon log. An explicit push/pull remains an operator-directed transfer.
+
+- Count uploaded positions, not distinct hashes. Repeated chunks, layout-only
+  reorders and truncations now drive the receiver with the correct frame count.
+- Support creating and truncating to an empty file via a negotiated empty-layout
+  push. Peers without that capability receive an explicit error, not a false
+  success. Disabling parked-transfer persistence does not disable layout checks.
+- A pull checks whether its destination was edited or replaced while bytes were
+  in flight. On a detected change it preserves the local copy. Cancellation and
+  unexpected disconnection clean up staged images without deleting the live file.
+- Pull distinguishes a committed empty file from a missing/partial-only manifest.
+  Explicit pull reports missing files per item and records the version returned
+  with the verified manifest, even when no content chunks crossed the network.
+
+### Storage and deployment hardening
+
+- `check-storage` validates sync/state separation without writing files or
+  opening sockets. The daemon and explicit commands use the same check and
+  honor the configured manifest cache. See the configuration guide before
+  upgrading a deployment with a non-default cache path.
+- `init` preserves existing config. New devices have distinct persistent IDs;
+  explicit sync and daemon mode agree when no name is configured. An explicit
+  `peers --config` no longer falls back to an unrelated trust store.
+- Key files are created exclusively; an incomplete or mismatched keypair
+  stops startup rather than silently changing device identity.
+- SQLite file/chunk updates are atomic. Explicit rollback works and concurrent
+  saves cannot mix chunk generations. Listing reads a single ordered snapshot
+  using an additive `(file_path, chunk_index)` index; no data migration required.
+- Partial daemon startup now unwinds workers, listeners and stores. Compose
+  launches the daemon and persists each peer's private state separately.
+- The publish workflow verifies the SBOM together with the distributions but
+  passes only the wheel and sdist to PyPI. Demo CI retains fresh recordings when
+  the comparison fails, and container CI checks startup and state isolation.
+
 ### Added
 
 - The demo page now shows content-defined chunking doing its job, not

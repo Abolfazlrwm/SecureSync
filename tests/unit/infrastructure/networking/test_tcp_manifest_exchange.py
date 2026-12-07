@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
+import pytest
+
+from securesync.core.protocol import PacketType
 from securesync.domain.chunk import ChunkAlgorithm, ChunkCollection, ChunkHash, ChunkMetadata
 from securesync.domain.conflict import VersionVector
 from securesync.domain.networking import Peer, PeerAddress, PeerCapabilities, PeerIdentity
@@ -426,3 +430,132 @@ class TestCompressionNegotiation:
         finally:
             await transport_a.stop()
             await transport_b.stop()
+
+
+@pytest.mark.parametrize("compress", [False, True])
+async def test_pull_streams_bounded_pages_over_one_connection(tmp_path, monkeypatch, compress):
+    from securesync.infrastructure.networking import tcp_manifest_exchange as adapter
+
+    monkeypatch.setattr(adapter, "_PULL_PAGE_BYTES", 3000, raising=False)
+    client, server, _, shared = _paired_transports(
+        tmp_path, 19469, 19470, compression_a=compress, compression_b=compress
+    )
+    # Repeated digests must retain every matching position, even across pages.
+    bodies = [bytes([i % 3]) * 1024 for i in range(9)]
+    entries = tuple(
+        ChunkMetadata(
+            str(i),
+            i,
+            len(body),
+            i * 1024,
+            ChunkHash(ChunkAlgorithm.SHA256, hashlib.sha256(body).hexdigest()),
+        )
+        for i, body in enumerate(bodies)
+    )
+    path = shared / "repeats.bin"
+    path.write_bytes(b"".join(bodies))
+    FileChunkRepository(tmp_path / "manifests-b").save(ChunkCollection(path, 1024, 9216, entries))
+    frames = []
+    original = server._channel.seal
+
+    def count_frame(session, packet_type, payload):
+        if packet_type == PacketType.CHUNK_DATA:
+            frames.append(
+                (
+                    payload.get("chunk_page"),
+                    payload.get("more_chunks"),
+                    sum(len(c["data"]) for c in payload["chunks"]),
+                )
+            )
+        return original(session, packet_type, payload)
+
+    monkeypatch.setattr(server._channel, "seal", count_frame)
+    connections = 0
+    original_handler = server._handle_connection
+
+    async def count_connection(reader, writer):
+        nonlocal connections
+        connections += 1
+        await original_handler(reader, writer)
+
+    monkeypatch.setattr(server, "_handle_connection", count_connection)
+    await server.start()
+    try:
+        chunks = [
+            chunk
+            async for chunk in client.request_chunks(
+                _peer("dev-b", 19470), "repeats.bin", [entry.chunk_hash.digest for entry in entries]
+            )
+        ]
+    finally:
+        await server.stop()
+    assert connections == 1
+    assert [chunk.metadata.index for chunk in chunks] == list(range(9))
+    assert [chunk.data for chunk in chunks] == bodies
+    assert max(size for _, _, size in frames) <= 3000, frames
+    assert [page for page, _, _ in frames] == list(range(len(frames)))
+    assert [more for _, more, _ in frames] == [True] * (len(frames) - 1) + [False]
+
+
+async def test_unpaged_request_gets_one_legacy_reply(tmp_path, monkeypatch):
+    client, server, _, shared = _paired_transports(tmp_path, 19471, 19472)
+    repo = FileChunkRepository(tmp_path / "manifests-b")
+    _write_and_save(shared, "legacy.txt", b"old peer", repo)
+    request = client._channel.seal
+    reply = server._channel.seal
+    replies = []
+
+    def legacy_request(session, kind, payload):
+        # Old requesters do not advertise support for multiple replies.
+        payload.pop("paged_chunks", None)
+        return request(session, kind, payload)
+
+    def capture_reply(session, kind, payload):
+        replies.append(payload)
+        return reply(session, kind, payload)
+
+    monkeypatch.setattr(client._channel, "seal", legacy_request)
+    monkeypatch.setattr(server._channel, "seal", capture_reply)
+    await server.start()
+    try:
+        chunks = [
+            chunk
+            async for chunk in client.request_chunks(
+                _peer("dev-b", 19472), "legacy.txt", ["a" * 64]
+            )
+        ]
+    finally:
+        await server.stop()
+    assert [c.data for c in chunks] == [b"old peer"]
+    assert len(replies) == 1
+    assert "chunk_page" not in replies[0] and "more_chunks" not in replies[0]
+
+
+async def test_stop_drains_active_pull(tmp_path, monkeypatch):
+    import asyncio
+
+    client, server, _, shared = _paired_transports(tmp_path, 19473, 19474)
+    _write_and_save(shared, "report", b"chunk", FileChunkRepository(tmp_path / "manifests-b"))
+    waiting = asyncio.Event()
+
+    async def slow_write(writer, message):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "_write_message", slow_write)
+    await server.start()
+
+    async def pull():
+        return [c async for c in client.request_chunks(_peer("dev-b", 19474), "report", ["a" * 64])]
+
+    task = asyncio.create_task(pull())
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        await asyncio.wait_for(server.stop(), timeout=5)
+        with pytest.raises((ConnectionError, asyncio.IncompleteReadError)):
+            await asyncio.wait_for(task, timeout=5)
+        assert not server._handlers
+    finally:
+        await server.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

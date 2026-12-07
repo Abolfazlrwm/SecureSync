@@ -76,11 +76,11 @@ class FileChunkRepository(ChunkRepository):
                 or is not well-formed.
         """
         manifest_path = self._manifest_path(source_path)
-        if not manifest_path.exists():
-            return None
         try:
             payload = orjson.loads(manifest_path.read_bytes())
             return collection_from_dict(payload)
+        except FileNotFoundError:
+            return None
         except (OSError, orjson.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
             raise ChunkEngineError(
                 f"Failed to load chunk manifest for {source_path}: {exc}"

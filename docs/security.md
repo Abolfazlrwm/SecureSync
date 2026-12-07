@@ -179,6 +179,9 @@ it accordingly:
 
 Long-term identity keys are stored as raw bytes under the storage
 directory (`identity.private` / `identity.public`), with the private
-key file written with `0600` permissions. They are **not** encrypted
+key file created owner-only on POSIX. On Windows, protect the storage
+directory with an ACL limited to the device account. Startup refuses a
+partial or mismatched pair instead of silently replacing its identity;
+restore both matching files from a protected backup before restarting. They are **not** encrypted
 at rest today; passphrase-protected key files (Argon2id-derived) are a
 planned hardening step and will be documented here when they land.

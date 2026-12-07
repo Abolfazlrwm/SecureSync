@@ -4,12 +4,12 @@
 
 profile: "production"
 
-device_id: null  # null/omitted: a fresh UUID is generated on first run
+device_id: null  # null/omitted: derived from the persistent device identity
 
 storage:
   sync_directory: "/home/securesync/data"
-  database_path: "/home/securesync/metadata.db"
-  chunk_repository_path: "/home/securesync/chunks"
+  database_path: "/home/securesync/state/metadata.db"
+  chunk_repository_path: "/home/securesync/state/chunks"
   chunk_size: 4194304  # 4 MiB
   watch_enabled: true  # daemon syncs files the moment they change
 

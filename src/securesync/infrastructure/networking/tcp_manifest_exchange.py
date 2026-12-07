@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import struct
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -64,11 +64,17 @@ from securesync.infrastructure.networking.message_io import (
     _LENGTH_PREFIX_FORMAT,
     MAX_CONCURRENT_CONNECTIONS,
     MAX_MESSAGE_SIZE,
+    MESSAGE_READ_TIMEOUT,
     read_length_prefixed,
 )
 from securesync.infrastructure.networking.replay_protection import ReplayProtectionError
 from securesync.infrastructure.networking.secure_channel import SecureChannel
-from securesync.infrastructure.networking.session_store import NoSessionError, SessionStore
+from securesync.infrastructure.networking.session_store import (
+    NoSessionError,
+    PeerSession,
+    SessionStore,
+)
+from securesync.shared.exceptions import ChunkEngineError
 from securesync.shared.safe_path import UnsafePathError, resolve_within
 
 logger = structlog.get_logger(__name__)
@@ -88,6 +94,14 @@ _MAX_ANNOUNCED_CHUNK_BYTES = 64 * 1024 * 1024
 #: an announced layout may not describe a file the receiver would
 #: refuse to assemble anyway.
 _MAX_ANNOUNCED_FILE_BYTES = 64 * 1024 * 1024 * 1024
+
+
+# Target uncompressed response size. One legal chunk larger than the target
+# travels alone; the transport's hard frame limit never changes.
+_PULL_PAGE_BYTES = 8 * 1024 * 1024
+_PULL_PAGE_CHUNKS = 128
+# Room for the packet header, AEAD envelope, outer map and capabilities.
+_FRAME_HEADROOM = 4096
 
 
 class _MetadataLookup(Protocol):
@@ -229,7 +243,8 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         self._compression_enabled = compression_enabled
         self._partial_inventory_provider = partial_inventory_provider
         self._announced_layouts = announced_layouts
-        self._active_connections = 0
+        self._handlers: set[asyncio.Task[None]] = set()
+        self._stopping = False
         self._server: asyncio.Server | None = None
 
     async def start(self) -> None:
@@ -238,15 +253,22 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         Raises:
             OSError: If `listen_port` can't be bound.
         """
+        self._stopping = False
         self._server = await asyncio.start_server(
             self._handle_connection, self._listen_host, self._listen_port
         )
         logger.info("manifest_exchange_started", host=self._listen_host, port=self._listen_port)
 
     async def stop(self) -> None:
-        """Stop accepting inbound manifest requests."""
+        """Close the listener and drain active requests before state stores shut down."""
         if self._server is not None:
+            self._stopping = True
             self._server.close()
+            handlers = list(self._handlers)
+            for task in handlers:
+                task.cancel()
+            if handlers:
+                await asyncio.gather(*handlers, return_exceptions=True)
             await self._server.wait_closed()
             self._server = None
             logger.info("manifest_exchange_stopped")
@@ -319,6 +341,9 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         if self._compression_enabled:
             apply_announced_capabilities(response_session, response_packet.payload)
         layout_acknowledged = bool(response_packet.payload.get("layout_ack", False))
+        empty_push_accepted = (
+            layout_acknowledged and response_packet.payload.get("empty_push") is True
+        )
         if not response_packet.payload["found"]:
             # The peer has no committed manifest for this file — but it
             # may be mid-way through assembling one from an interrupted
@@ -331,13 +356,15 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             # zero. An empty collection carries no chunks, so its
             # nominal chunk_size (validated positive) is cosmetic.
             partial = self._partial_from_response(response_packet.payload)
-            if partial is not None:
+            if partial is not None or layout_acknowledged:
                 return ManifestWithVersion(
                     collection=ChunkCollection(
                         source_path=Path(relative_path), chunk_size=1, total_size=0, chunks=()
                     ),
                     version=None,
                     partial=partial,
+                    committed=False,
+                    empty_push_accepted=empty_push_accepted,
                     layout_acknowledged=layout_acknowledged,
                 )
             return None
@@ -350,6 +377,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             collection=collection,
             version=version,
             partial=self._partial_from_response(response_packet.payload),
+            empty_push_accepted=empty_push_accepted,
             layout_acknowledged=layout_acknowledged,
         )
 
@@ -394,7 +422,8 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             )
         payload = {
             "relative_path": relative_path,
-            "chunk_hashes": chunk_hashes,
+            "chunk_hashes": list(dict.fromkeys(chunk_hashes)),
+            "paged_chunks": True,
             **capability_payload(enabled=self._compression_enabled),
         }
         frame = self._channel.seal(session, PacketType.CHUNK_REQUEST, payload)
@@ -404,17 +433,40 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         )
         try:
             await self._write_message(writer, {"envelope": frame})
-            response = await self._read_message(reader)
+            expected_page = 0
+            while True:
+                response = await self._read_message(reader)
+                packet, response_session = self._channel.open(response["envelope"])
+                if (
+                    packet.header.packet_type is not PacketType.CHUNK_DATA
+                    or response_session.session_id != session.session_id
+                ):
+                    raise ProtocolError("Unexpected chunk response type or session")
+                if self._compression_enabled:
+                    apply_announced_capabilities(response_session, packet.payload)
+                chunks = packet.payload.get("chunks")
+                if not isinstance(chunks, list):
+                    raise ProtocolError("Invalid chunk response")
+                if "chunk_page" in packet.payload or "more_chunks" in packet.payload:
+                    page = packet.payload.get("chunk_page")
+                    more = packet.payload.get("more_chunks")
+                    if type(page) is not int or page != expected_page or type(more) is not bool:
+                        raise ProtocolError("Invalid chunk page sequence")
+                    if more and not chunks:
+                        raise ProtocolError("Chunk stream made no progress")
+                elif expected_page == 0:
+                    more = False  # old peer: one complete CHUNK_DATA response
+                else:
+                    raise ProtocolError("Missing final chunk page")
+                for chunk_payload in chunks:
+                    yield self._chunk_from_payload(chunk_payload)
+                if not more:
+                    break
+                expected_page += 1
         finally:
             writer.close()
             with contextlib.suppress(ConnectionError):
                 await writer.wait_closed()
-
-        response_packet, response_session = self._channel.open(response["envelope"])
-        if self._compression_enabled:
-            apply_announced_capabilities(response_session, response_packet.payload)
-        for chunk_payload in response_packet.payload["chunks"]:
-            yield self._chunk_from_payload(chunk_payload)
 
     async def notify_delete(
         self, peer: Peer, relative_path: str, tombstone_vector: VersionVector
@@ -478,14 +530,16 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         """Answer one inbound manifest or chunk-data request on its own connection."""
-        if self._active_connections >= MAX_CONCURRENT_CONNECTIONS:
-            logger.warning("manifest_refused_too_many", active=self._active_connections)
+        if self._stopping or len(self._handlers) >= MAX_CONCURRENT_CONNECTIONS:
+            logger.warning("manifest_connection_refused", active=len(self._handlers))
             writer.close()
             with contextlib.suppress(ConnectionError):
                 await writer.wait_closed()
             return
 
-        self._active_connections += 1
+        handler = asyncio.current_task()
+        assert handler is not None
+        self._handlers.add(handler)
         try:
             request = await self._read_message(reader)
             # The session comes from the frame's authenticated session_id, not
@@ -500,8 +554,8 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                 apply_announced_capabilities(session, request_packet.payload)
 
             if request_packet.header.packet_type == PacketType.CHUNK_REQUEST:
-                response_payload = self._build_chunk_response(request_packet.payload)
-                response_type = PacketType.CHUNK_DATA
+                await self._send_chunk_response(writer, session, request_packet.payload)
+                return
             elif request_packet.header.packet_type == PacketType.FILE_DELETE:
                 response_payload = await self._build_delete_response(request_packet.payload)
                 response_type = PacketType.FILE_DELETE
@@ -521,13 +575,20 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                 },
             )
             await self._write_message(writer, {"envelope": response_frame})
+        except asyncio.CancelledError:
+            # An interrupted page is never committed by the pull use case. Do
+            # not wait for a stalled peer to drain the send buffer on shutdown.
+            writer.transport.abort()
+            raise
         except (
             asyncio.IncompleteReadError,
-            ConnectionError,
+            OSError,
+            ChunkEngineError,
             KeyError,
             ProtocolError,
             ReplayProtectionError,
         ) as e:
+            writer.transport.abort()
             logger.warning("manifest_exchange_request_failed", error=str(e))
         except UnsafePathError as e:
             # A peer asked for a path outside our sync root. Dropping
@@ -535,7 +596,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             # the request never reaches the chunk repository.
             logger.warning("manifest_exchange_path_rejected", error=str(e))
         finally:
-            self._active_connections -= 1
+            self._handlers.discard(handler)
             writer.close()
             with contextlib.suppress(ConnectionError):
                 await writer.wait_closed()
@@ -572,6 +633,8 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                 layout = self._validated_announcement(request_payload, relative_path)
                 if layout is not None and self._announced_layouts.record(relative_path, layout):
                     response["layout_ack"] = True
+                    if layout.collection.total_size == 0 and layout.collection.chunk_count == 0:
+                        response["empty_push"] = True
             except Exception as exc:  # noqa: BLE001 - peer-input guard
                 logger.warning(
                     "announced_layout_rejected",
@@ -686,34 +749,74 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             return None
         return getattr(meta, "version_vector", None)
 
-    def _build_chunk_response(self, request_payload: dict[str, Any]) -> dict[str, Any]:
-        """Read the requested chunks' real bytes from the local file and build a response."""
-        relative_path = request_payload["relative_path"]
-        requested_hashes = set(request_payload["chunk_hashes"])
-        local_path = self._safe_resolve(relative_path)
-        collection = self._chunk_repository.load(local_path)
+    async def _send_chunk_response(
+        self, writer: asyncio.StreamWriter, session: PeerSession, request: dict[str, Any]
+    ) -> None:
+        """Send one snapshot's requested ranges; never buffer file-sized streamed responses."""
+        path = self._safe_resolve(request["relative_path"])
+        requested = set(request["chunk_hashes"])
+        paged = request.get("paged_chunks") is True
+        collection = await asyncio.to_thread(self._chunk_repository.load, path)
+        entries = collection.chunks if collection is not None else ()
+        for number, (page, more) in enumerate(self._chunk_pages(entries, requested, paged)):
+            chunks = await asyncio.to_thread(self._read_page, path, page) if page else []
+            payload: dict[str, Any] = {
+                "chunks": chunks,
+                **capability_payload(enabled=self._compression_enabled),
+            }
+            if paged:
+                payload.update(chunk_page=number, more_chunks=more)
+            frame = self._channel.seal(session, PacketType.CHUNK_DATA, payload)
+            # Wait for backpressure before reading the next page from disk.
+            await asyncio.wait_for(
+                self._write_message(writer, {"envelope": frame}), timeout=MESSAGE_READ_TIMEOUT
+            )
 
-        chunks_payload: list[dict[str, Any]] = []
-        if collection is not None:
-            with local_path.open("rb") as file:
-                for metadata in collection.chunks:
-                    chunk_hash = metadata.chunk_hash
-                    if chunk_hash is None or chunk_hash.digest not in requested_hashes:
-                        continue
-                    file.seek(metadata.offset)
-                    data = file.read(metadata.size)
-                    chunks_payload.append(
-                        {
-                            "chunk_id": metadata.chunk_id,
-                            "index": metadata.index,
-                            "size": metadata.size,
-                            "offset": metadata.offset,
-                            "hash_algorithm": chunk_hash.algorithm.value,
-                            "hash_digest": chunk_hash.digest,
-                            "data": data,
-                        }
-                    )
-        return {"chunks": chunks_payload}
+    @staticmethod
+    def _chunk_pages(
+        entries: tuple[ChunkMetadata, ...], requested: set[str], paged: bool
+    ) -> Iterator[tuple[list[ChunkMetadata], bool]]:
+        page: list[ChunkMetadata] = []
+        used = 0
+        hard_budget = MAX_MESSAGE_SIZE - _FRAME_HEADROOM
+        for entry in entries:
+            if entry.chunk_hash is None or entry.chunk_hash.digest not in requested:
+                continue
+            # Account for the encoded metadata and the binary length prefix
+            # before reading the range. b"" already accounts for a bin8 prefix;
+            # four extra bytes safely cover promotion to bin16/bin32.
+            size = entry.size + len(msgpack.packb(_chunk_payload(entry, b""))) + 4
+            if entry.size > _MAX_ANNOUNCED_CHUNK_BYTES or size > hard_budget:
+                raise ProtocolError("Chunk exceeds the supported response size")
+            if (
+                paged
+                and page
+                and (
+                    len(page) >= _PULL_PAGE_CHUNKS
+                    or used + size > min(_PULL_PAGE_BYTES, hard_budget)
+                )
+            ):
+                yield page, True
+                page = []
+                used = 0
+            if used + size > hard_budget:
+                raise ProtocolError("Pull requires a client with paged chunk responses")
+            page.append(entry)
+            used += size
+        # No matches is a valid, explicitly final empty response.
+        yield page, False
+
+    @staticmethod
+    def _read_page(path: Path, entries: list[ChunkMetadata]) -> list[dict[str, Any]]:
+        result = []
+        with path.open("rb") as stream:
+            for entry in entries:
+                stream.seek(entry.offset)
+                data = stream.read(entry.size)
+                if len(data) != entry.size:
+                    raise ProtocolError("File changed while serving a chunk page")
+                result.append(_chunk_payload(entry, data))
+        return result
 
     @staticmethod
     def _chunk_from_payload(payload: dict[str, Any]) -> Chunk:
@@ -758,3 +861,17 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             UnsafePathError: If the path would resolve outside the sync root.
         """
         return resolve_within(self._sync_root, relative_path)
+
+
+def _chunk_payload(entry: ChunkMetadata, data: bytes) -> dict[str, Any]:
+    digest = entry.chunk_hash
+    assert digest is not None  # _chunk_pages selects only hashed entries
+    return {
+        "chunk_id": entry.chunk_id,
+        "index": entry.index,
+        "size": entry.size,
+        "offset": entry.offset,
+        "hash_algorithm": digest.algorithm.value,
+        "hash_digest": digest.digest,
+        "data": data,
+    }

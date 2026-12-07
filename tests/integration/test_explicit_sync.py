@@ -142,9 +142,19 @@ async def _wait_for_baseline(storage_dir: Path, file_path: Path) -> None:
 
 
 class TestExplicitSync:
-    async def test_push_moves_a_new_file_and_pins_the_peer(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("named", [True, False])
+    async def test_push_moves_a_new_file_and_pins_the_peer(
+        self, tmp_path: Path, named: bool
+    ) -> None:
         config_a, sync_a = _write_config(tmp_path, device_id="device-a", base_port=19710)
         config_b, sync_b = _write_config(tmp_path, device_id="device-b", base_port=19720)
+
+        for path in (config_a, config_b):
+            cfg = yaml.safe_load(path.read_text())
+            if not named:
+                del cfg["device_id"]
+            cfg["storage"]["chunk_repository_path"] = str(path.parent / "manifests")
+            path.write_text(yaml.safe_dump(cfg))
 
         with (
             patch("securesync.infrastructure.networking.mdns_discovery.Zeroconf"),
@@ -165,18 +175,40 @@ class TestExplicitSync:
 
                 await _wait_for_file(sync_b / "report.md", _REPORT_BODY)
 
+                for config, local_file in (
+                    (config_a, sync_a / "report.md"),
+                    (config_b, sync_b / "report.md"),
+                ):
+                    repo = FileChunkRepository(storage_dir=config.parent / "manifests")
+                    for _ in range(100):
+                        if await asyncio.to_thread(repo.load, local_file) is not None:
+                            break
+                        await asyncio.sleep(_POLL_INTERVAL)
+                    else:
+                        pytest.fail("baseline not saved in the configured cache")
+
                 # Trust-on-first-use: the handshake pinned device-b's
                 # identity into the same trust store the daemon reads.
                 trust_file = tmp_path / "device-a" / "storage" / "trusted_peers.json"
                 pinned = json.loads(trust_file.read_text())
-                assert "device-b" in pinned
+
+                def expected_name(config: Path, name: str) -> str:
+                    if named:
+                        return name
+                    from hashlib import sha256
+
+                    return sha256(
+                        (config.parent / "storage/identity.public").read_bytes()
+                    ).hexdigest()[:32]
+
+                assert set(pinned) == {expected_name(config_b, "device-b")}
 
                 # The receiver recorded the version vector the push
                 # carried, not one it invented.
                 assert device_b.orchestrator is not None
                 meta = await device_b.orchestrator.metadata_repo.get_file_metadata("report.md")
                 assert meta is not None
-                assert meta.version_vector.counters.get("device-a") == 1
+                assert meta.version_vector.counters.get(expected_name(config_a, "device-a")) == 1
             finally:
                 await device_b.stop()
 
@@ -359,3 +391,105 @@ class TestExplicitSync:
                 assert list(sync_b.rglob("*.part")) == []
             finally:
                 await device_b.stop()
+
+
+@pytest.mark.parametrize("resume_days", [0, 7])
+async def test_repeat_shrink_empty_and_missing_roundtrip(tmp_path: Path, resume_days: int) -> None:
+    """Check the bytes and recorded lineage, not merely the sender's exit code."""
+    config_a, sync_a = _write_config(tmp_path, device_id="writer", base_port=19831)
+    config_b, sync_b = _write_config(tmp_path, device_id="reader", base_port=19841)
+    cfg = yaml.safe_load(config_b.read_text())
+    cfg["storage"].update({"resume_retention_days": resume_days, "watch_enabled": False})
+    config_b.write_text(yaml.safe_dump(cfg))
+    receiver = await _start_device(config_b, sync_b)
+    try:
+        cache = FileChunkRepository(Path(cfg["storage"]["chunk_repository_path"]))
+        for name, body in (
+            ("new-empty", b""),
+            ("report", b"Z" * (_CHUNK_SIZE * 3)),
+            ("report", b"X" * _CHUNK_SIZE + b"Z" * _CHUNK_SIZE),
+            ("report", b"Z" * _CHUNK_SIZE + b"X" * _CHUNK_SIZE),
+            ("report", b"Z" * _CHUNK_SIZE),
+            ("report", b""),
+        ):
+            (sync_a / name).write_bytes(body)
+            result = await sync_paths(str(config_a), [name], "127.0.0.1", 19841, direction="push")
+            assert result[0].error is None
+            await _wait_for_file(sync_b / name, body)
+            expected = await CalculateChunkHashesUseCase(
+                StreamingChunkReader(), SHA256HashProvider()
+            ).build_manifest(
+                sync_a / name, FixedSizeChunkingStrategy(_CHUNK_SIZE), chunk_size=_CHUNK_SIZE
+            )
+            # Bytes are renamed first; wait for the *new* baseline, not a stale row.
+            for _ in range(100):
+                manifest = await asyncio.to_thread(cache.load, sync_b / name)
+                if manifest and collection_fingerprint(manifest) == collection_fingerprint(
+                    expected
+                ):
+                    break
+                await asyncio.sleep(_POLL_INTERVAL)
+            else:
+                pytest.fail("receiver did not record the committed layout")
+
+        (sync_a / "report").write_bytes(b"replace me")
+        (sync_a / "absent").write_bytes(b"keep me")
+        pulled, missing = await sync_paths(
+            str(config_a), ["report", "absent"], "127.0.0.1", 19841, direction="pull"
+        )
+        assert pulled.error is None and pulled.transferred_count == 0
+        assert (sync_a / "report").read_bytes() == b""
+        assert missing.error and "no committed manifest" in missing.error
+        assert (sync_a / "absent").read_bytes() == b"keep me"
+    finally:
+        await receiver.stop()
+
+
+async def test_interrupted_paged_pull_preserves_old_copy_and_retry_commits(tmp_path, monkeypatch):
+    from securesync.core.protocol import PacketType
+    from securesync.infrastructure.networking import tcp_manifest_exchange as adapter
+    from securesync.infrastructure.networking.secure_channel import SecureChannel
+
+    config_a, local = _write_config(tmp_path, device_id="client", base_port=19861)
+    config_b, remote = _write_config(tmp_path, device_id="server", base_port=19871)
+    before = b"keep my local file"
+    original = b"".join(bytes([i]) * _CHUNK_SIZE for i in range(6))
+    (local / "data").write_bytes(before)
+    (remote / "data").write_bytes(original)
+    collection = await CalculateChunkHashesUseCase(
+        StreamingChunkReader(), SHA256HashProvider()
+    ).build_manifest(
+        remote / "data", FixedSizeChunkingStrategy(_CHUNK_SIZE), chunk_size=_CHUNK_SIZE
+    )
+    FileChunkRepository(config_b.parent / "storage/chunks").save(collection)
+    # Force regular small pages; disconnect only after the first complete
+    # encrypted response, not at handshake or manifest lookup.
+    monkeypatch.setattr(adapter, "_PULL_PAGE_BYTES", 2 * _CHUNK_SIZE + 1024)
+    seal = SecureChannel.seal
+    interrupted = False
+
+    def disconnect_once(channel, session, kind, payload):
+        nonlocal interrupted
+        if kind is PacketType.CHUNK_DATA and payload.get("chunk_page") == 1 and not interrupted:
+            interrupted = True
+            raise ConnectionResetError("simulated disconnect after first page")
+        return seal(channel, session, kind, payload)
+
+    monkeypatch.setattr(SecureChannel, "seal", disconnect_once)
+    device = await _start_device(config_b, remote)
+    try:
+
+        async def pull():
+            return (
+                await sync_paths(str(config_a), ["data"], "127.0.0.1", 19871, direction="pull")
+            )[0]
+
+        failed = await pull()
+        assert interrupted and failed.error is not None
+        assert (local / "data").read_bytes() == before
+        assert await asyncio.to_thread(lambda: list(local.iterdir())) == [local / "data"]
+        retried = await pull()
+        assert retried.error is None and retried.transferred_count == 6
+        assert (local / "data").read_bytes() == original
+    finally:
+        await device.stop()

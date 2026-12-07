@@ -90,7 +90,7 @@ flowchart LR
 - An X25519 handshake with transcript binding and per-direction session
   keys; peers pin each other's Ed25519 identity on first use
 - Version vectors for conflict detection, with pluggable merge strategies
-  (last-writer-wins today)
+  (automatic sync preserves both copies on conflict)
 - Deletion propagation: a file deleted on one device is removed from
   every online peer, and from peers that come online later; an edit
   newer than the delete always wins
@@ -159,11 +159,14 @@ securesync config
 securesync peers
 
 # Inspect this device's sync state (files, storage, network settings)
-securesync status
+securesync status -c ~/.securesync/config.yaml
+
+# Confirm that the config, private state and chunk cache are outside the shared tree
+securesync check-storage -c ~/.securesync/config.yaml
 
 # Start the sync daemon: discovers peers over mDNS, watches the sync
 # directory, and syncs files the moment they change or a peer appears
-securesync daemon
+securesync daemon -c ~/.securesync/config.yaml
 ```
 
 To push a specific file to a peer right now, without waiting for the
@@ -171,13 +174,13 @@ daemon's discovery loop (the peer's port is the `network.port` from
 its `config.yaml`):
 
 ```bash
-securesync sync path/to/file.txt --peer 192.168.1.20:22000
+securesync sync -c ~/.securesync/config.yaml path/to/file.txt --peer 192.168.1.20:22000
 ```
 
 To pull a file from a peer:
 
 ```bash
-securesync pull path/to/file.txt --peer 192.168.1.20:22000
+securesync pull -c ~/.securesync/config.yaml path/to/file.txt --peer 192.168.1.20:22000
 ```
 
 After replacing a device or rotating keys, reset trust for it:
@@ -185,6 +188,23 @@ After replacing a device or rotating keys, reset trust for it:
 ```bash
 securesync trust <peer-device-id>
 ```
+
+Large pulls use a single connection with bounded encrypted responses when both
+peers support paging. The receiver checks the completed file before replacing
+the destination; a broken connection leaves the previous copy in place.
+
+## Verify local files without syncing
+
+Run `securesync verify --all -c ~/.securesync/config.yaml` to check every live
+path recorded in the local metadata index. To check selected paths instead,
+use e.g. `securesync verify reports/quarterly.pdf notes.txt -c ~/.securesync/config.yaml`.
+Paths are relative to the shared directory, not the terminal's current directory.
+
+Verification streams the local bytes against the **recorded** chunk boundaries
+and SHA-256 digests, so changing the chunking configuration does not invalidate
+this check. It does not re-baseline files, connect to peers, or repair anything.
+Use `--json` for automation. [Verification results and exit codes](docs/troubleshooting.md#local-integrity-verification)
+explain the difference between a changed file and an inconclusive check.
 
 ## Configuration
 
@@ -206,7 +226,7 @@ The main sections are `storage` (sync directory, database path, chunk size),
 - [docs/deployment.md](docs/deployment.md) — Docker, docker-compose, systemd
 - [docs/troubleshooting.md](docs/troubleshooting.md) — symptoms and fixes
 - [docs/development.md](docs/development.md) — local setup, testing conventions
-- [docs/adr/](docs/adr/) — all 32 architecture decision records
+- [docs/adr/](docs/adr/) — architecture decision records
 - [CHANGELOG.md](CHANGELOG.md) — what changed in each release
 
 ## Benchmarks
@@ -246,8 +266,9 @@ next, and what is deliberately out of scope.
 - The handshake is a custom SIGMA-style protocol built on audited
   primitives from the `cryptography` library. The primitives are audited;
   the protocol composition is not.
-- Conflict handling is last-writer-wins. Concurrent edits to the same file
-  are detected, not merged.
+- Automatic sync leaves both copies untouched on a detected version conflict.
+  Inspect the `file_conflict_preserved` event and compare both copies before
+  explicitly pushing or pulling the version you want. There is no automatic text merge.
 
 ## FAQ
 

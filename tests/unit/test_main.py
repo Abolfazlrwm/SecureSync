@@ -28,6 +28,7 @@ import contextlib
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 from securesync.infrastructure.crypto.ed25519_identity_provider import Ed25519IdentityProvider
@@ -195,3 +196,17 @@ class TestBootstrapWiring:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=5)
+
+
+async def test_failed_start_releases_state_and_listeners(tmp_path: Path) -> None:
+    config = _write_config(tmp_path, base_port=19560)
+    with (
+        patch(
+            "securesync.main.TcpManifestExchangeTransport.start",
+            side_effect=OSError("startup failed"),
+        ),
+        pytest.raises(OSError, match="startup failed"),
+    ):
+        await bootstrap(str(config))
+    # A fresh daemon can immediately claim the same state directory and ports.
+    await _run_and_stop(config)

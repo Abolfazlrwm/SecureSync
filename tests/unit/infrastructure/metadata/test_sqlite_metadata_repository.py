@@ -1,6 +1,7 @@
 """Unit tests for SqliteMetadataRepository."""
 
 import asyncio
+import sqlite3
 from datetime import UTC, datetime
 
 import pytest
@@ -180,3 +181,69 @@ async def test_ack_repository_coexists_with_metadata_repository(tmp_path):
     finally:
         await metadata.close()
         await acks.close()
+
+
+def _record(path, epoch, count=2):
+    return FileMetadata(
+        path,
+        VersionVector({"device": epoch}),
+        datetime.now(UTC),
+        chunks=[ChunkMetadata(f"{epoch}-{i}", i, 1, i) for i in reversed(range(count))],
+    )
+
+
+async def test_transaction_can_roll_back_replacement_and_delete(repo):
+    original = _record("a", 1, 1)
+    await repo.save_file_metadata(original)
+    await repo.begin_transaction()
+    await repo.save_file_metadata(_record("b", 2))
+    await repo.delete_file_metadata("a")
+    await repo.rollback()
+    stored = await repo.get_file_metadata("a")
+    assert stored.version_vector == original.version_vector
+    assert stored.last_modified == original.last_modified
+    assert [c.chunk_id for c in stored.chunks] == ["1-0"]
+    assert await repo.get_file_metadata("b") is None
+
+
+async def test_failed_chunk_write_preserves_original_record(repo):
+    original = _record("a", 1, 1)
+    await repo.save_file_metadata(original)
+    await repo._connection.execute(
+        "CREATE TRIGGER fail_chunk BEFORE INSERT ON chunks WHEN NEW.chunk_index = 0 "
+        "BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="simulated storage failure"):
+        await repo.save_file_metadata(_record("a", 2))
+    await repo.save_file_metadata(_record("other", 1, 0))
+    stored = await repo.get_file_metadata("a")
+    assert stored.version_vector == original.version_vector
+    assert stored.last_modified == original.last_modified
+    assert [c.chunk_id for c in stored.chunks] == ["1-0"]
+
+
+async def test_concurrent_writes_leave_one_complete_generation(repo):
+    await asyncio.gather(*(repo.save_file_metadata(_record("shared", gen, 3)) for gen in range(8)))
+    result = await repo.get_file_metadata("shared")
+    gen = result.version_vector.counters["device"]
+    assert [chunk.chunk_id for chunk in result.chunks] == [f"{gen}-{i}" for i in range(3)]
+
+
+async def test_listing_uses_one_select_including_chunkless_files(repo):
+    await repo.save_file_metadata(_record("a", 2))
+    await repo.save_file_metadata(FileMetadata("gone", VersionVector(), datetime.now(UTC), True))
+    statements = []
+    await repo._connection.set_trace_callback(statements.append)
+    files = {f.file_path: f for f in await repo.list_all_files()}
+    assert [c.chunk_id for c in files["a"].chunks] == ["2-0", "2-1"]
+    assert files["gone"].is_deleted and not files["gone"].chunks
+    assert len([sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]) == 1
+
+
+async def test_explicit_transaction_is_owned_by_its_task(repo):
+    await repo.begin_transaction()
+    await repo.save_file_metadata(_record("pending", 1))
+    with pytest.raises(RuntimeError, match="different task"):
+        await asyncio.create_task(repo.commit())
+    await repo.commit()
+    assert await asyncio.create_task(repo.get_file_metadata("pending")) is not None

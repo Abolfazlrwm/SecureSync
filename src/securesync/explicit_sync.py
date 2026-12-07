@@ -118,8 +118,10 @@ async def sync_paths(
             sync root or doesn't exist, or the peer couldn't be
             reached for a handshake.
     """
-    config = YamlConfigLoader.load(config_path)
-    device_id = config.device_id or "explicit-sync"
+    try:
+        config = YamlConfigLoader.load_for_sync(config_path)
+    except (OSError, ValueError, TypeError) as exc:
+        raise ExplicitSyncError(f"Invalid sync configuration: {exc}") from exc
     storage_dir = Path(config.storage.database_path).resolve().parent  # noqa: ASYNC240
     sync_root = Path(config.storage.sync_directory).resolve()  # noqa: ASYNC240
 
@@ -132,6 +134,7 @@ async def sync_paths(
     try:
         identity_provider = Ed25519IdentityProvider(storage_dir)
         own_identity = identity_provider.load_or_create()
+        device_id = config.device_id or own_identity.default_device_id
 
         sessions = SessionStore()
         handshake = X25519Handshake(
@@ -169,7 +172,9 @@ async def sync_paths(
         transport = TcpTransferTransport(
             device_id, "127.0.0.1", config.network.transfer_port, cipher, sessions
         )
-        chunk_repository = FileChunkRepository(storage_dir=storage_dir / "chunks")
+        chunk_repository = FileChunkRepository(
+            storage_dir=Path(config.storage.chunk_repository_path)
+        )
         manifest_exchange = TcpManifestExchangeTransport(
             device_id,
             "127.0.0.1",
@@ -209,7 +214,6 @@ async def sync_paths(
             outcome = await _sync_one(
                 direction,
                 sync_file_use_case,
-                manifest_exchange,
                 metadata_repo,
                 peer,
                 sync_root,
@@ -227,7 +231,6 @@ async def sync_paths(
 async def _sync_one(
     direction: Literal["push", "pull"],
     sync_file_use_case: SyncFileUseCase,
-    manifest_exchange: TcpManifestExchangeTransport,
     metadata_repo: SqliteMetadataRepository,
     peer: Peer,
     sync_root: Path,
@@ -248,19 +251,18 @@ async def _sync_one(
             result = await sync_file_use_case.pull(
                 peer, sync_root, relative_path, strategy, chunk_size=chunk_size
             )
-            # The pulled file is now part of this device's state; record
-            # the version the peer reported so a later concurrent edit
-            # on either side resolves against real vectors, not guesses.
-            if result.transferred_count > 0:
-                peer_mv = await manifest_exchange.request_manifest(peer, relative_path)
-                if peer_mv is not None and peer_mv.version is not None:
-                    await metadata_repo.save_file_metadata(
-                        FileMetadata(
-                            file_path=relative_path,
-                            version_vector=peer_mv.version,
-                            last_modified=datetime.now(UTC),
-                        )
+            if not result.remote_found:
+                raise ExplicitSyncError(f"Peer has no committed manifest for {relative_path!r}")
+            # Record the version paired with the bytes we actually verified,
+            # including a zero-chunk transfer. A later lookup can race an edit.
+            if result.source_version is not None:
+                await metadata_repo.save_file_metadata(
+                    FileMetadata(
+                        file_path=relative_path,
+                        version_vector=result.source_version,
+                        last_modified=datetime.now(UTC),
                     )
+                )
         return FileSyncOutcome(
             relative_path=relative_path,
             direction=direction,

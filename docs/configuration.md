@@ -15,6 +15,31 @@ Right now two sources exist:
 Command-line flags and `SECURESYNC_*` environment variables are planned
 but not implemented yet; the daemon only takes `--config`.
 
+## Check the storage layout before starting
+
+Run `securesync check-storage -c config.yaml` from the daemon's working
+directory. It reads the configuration without creating a database, generating keys,
+or opening a socket; an invalid layout exits nonzero. This is a layout check,
+not a permissions or connectivity probe.
+
+The database directory also holds the device identity and peer pins. Keep
+it and the daemon configuration outside the sync tree, and use a separate, non-overlapping chunk cache.
+An empty config is not a safe deployment layout. Relative paths are relative
+to the process working directory. When the cache path is omitted it defaults
+to `chunks` beside the database. Earlier versions ignored an explicit cache
+path at runtime: point it at the existing cache to retain baselines when
+upgrading. No files are moved automatically.
+
+## Device identity across upgrades
+
+New installations use a stable ID derived from the public signing key. The
+daemon and one-shot commands therefore agree even when `device_id` is omitted.
+Explicit names, including a legacy literal `auto`, keep their meaning: changing
+a name creates a different version-vector participant. Existing installations
+that need to retain a previous name should configure it explicitly. Verify
+fingerprints out of band when pairing; no trust pins are migrated or removed.
+Re-running `init` leaves the existing configuration unchanged.
+
 ## Schema (`config.yaml`)
 
 ```yaml
@@ -22,7 +47,7 @@ but not implemented yet; the daemon only takes `--config`.
 # only "production" is meaningfully wired today.
 profile: "production"
 
-# Omit (or null) to have a fresh UUID generated on first run.
+# Omit (or null) for a stable ID derived from the persistent device identity.
 device_id: null
 
 storage:

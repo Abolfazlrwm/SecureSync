@@ -5,8 +5,7 @@ import contextlib
 import signal
 import socket
 import sys
-import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from pathlib import Path
 
 import structlog
@@ -128,44 +127,47 @@ async def bootstrap(
             Exists so tests can grab a fully-wired orchestrator
             without needing a real mDNS network. Must not block.
     """
+    async with contextlib.AsyncExitStack() as resources:
+        await _serve(config_path, on_ready, resources)
+    logger.info("application_shutdown_complete")
+
+
+async def _cancel_worker(task: asyncio.Task[None]) -> None:
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def _serve(
+    config_path: str,
+    on_ready: Callable[[SyncOrchestrator], None] | None,
+    resources: contextlib.AsyncExitStack,
+) -> None:
     logger.info("application_bootstrap_started", config_path=config_path)
 
     # 1. Load configuration.
-    config = YamlConfigLoader.load(config_path)
-    device_id = config.device_id or str(uuid.uuid4())
+    config = YamlConfigLoader.load_for_sync(config_path)
     hostname = socket.gethostname()
 
-    # 2. Wire dependencies — every adapter here is a real implementation.
-    #
-    # Every successfully-started service is pushed onto `stop_stack`
-    # immediately after its start returns, and the `finally` below
-    # unwinds the stack in reverse. This matters because cancellation
-    # (Ctrl+C, SIGTERM) does not politely wait for startup to finish:
-    # on a slow runner a cancel can land while services are still being
-    # brought up, and without the stack the half-wired daemon would
-    # leave ports bound and databases open. (Found on CI: a Windows
-    # runner cancelled bootstrap mid-setup and the test's identity file
-    # never appeared.)
-    stop_stack: list[Callable[[], Awaitable[None]]] = []
-    drain_task: asyncio.Task[None] | None = None
-    receive_pushes_task: asyncio.Task[None] | None = None
-
+    # Register teardown as services start, not after bootstrap completes.
+    # Later workers stop before the listeners and databases they depend on.
     metadata_repo = SqliteMetadataRepository(config.storage.database_path)
     await metadata_repo.connect()
-    stop_stack.append(metadata_repo.close)
+    resources.push_async_callback(metadata_repo.close)
 
     # ADR-0030: the per-peer "holds no copy" acknowledgements that the
     # tombstone reconciliation pass consumes. Same database file as the
     # metadata store — the two answer one question together.
     tombstone_acks = SqliteTombstoneAckRepository(config.storage.database_path)
     await tombstone_acks.connect()
-    stop_stack.append(tombstone_acks.close)
+    resources.push_async_callback(tombstone_acks.close)
     # One-off resolve() during startup bootstrap, not a hot loop — the
     # anyio/trio Path this rule wants isn't worth a new dependency here.
     storage_dir = Path(config.storage.database_path).resolve().parent  # noqa: ASYNC240
 
     identity_provider = Ed25519IdentityProvider(storage_dir)
     own_identity = identity_provider.load_or_create()
+    device_id = config.device_id or own_identity.default_device_id
     # Real fingerprint now: the identity's own public key, not a
     # display-only hash of the device_id.
     fingerprint = own_identity.public_key.hex()[:16]
@@ -198,8 +200,9 @@ async def bootstrap(
     )
     handshake_server = HandshakeServer(handshake)
     await handshake_server.start(_LISTEN_HOST, config.network.port)
-    stop_stack.append(handshake_server.stop)
+    resources.push_async_callback(handshake_server.stop)
     drain_task = asyncio.create_task(_drain_inbound_handshakes(handshake_server, sessions))
+    resources.push_async_callback(_cancel_worker, drain_task)
 
     session_coordinator = X25519SessionCoordinator(handshake, sessions)
     cipher = AesGcmCipher()
@@ -207,6 +210,7 @@ async def bootstrap(
         device_id, _LISTEN_HOST, config.network.transfer_port, cipher, sessions
     )
     await tcp_transport.start()
+    resources.push_async_callback(tcp_transport.stop)
 
     # ADR-0031: a configured bandwidth limit wraps the started TCP
     # transport at the port seam — pushes and pulls are paced, the TCP
@@ -229,10 +233,6 @@ async def bootstrap(
             mib_per_second=config.network.bandwidth_limit_mib_s,
             burst_bytes=burst,
         )
-    # The wrapper's stop delegates to the inner transport, so the TCP
-    # transport's own stop is the one entry the shutdown stack needs.
-    stop_stack.append(tcp_transport.stop)
-
     download_use_case = DownloadChunksUseCase(transport)
     upload_use_case = UploadChunksUseCase(transport)
 
@@ -248,7 +248,7 @@ async def bootstrap(
         chunk_size=config.storage.chunk_size,
         cdc_avg_chunk_size=config.storage.cdc_avg_chunk_size,
     )
-    chunk_repository = FileChunkRepository(storage_dir=storage_dir / "chunks")
+    chunk_repository = FileChunkRepository(storage_dir=Path(config.storage.chunk_repository_path))
 
     # The file-sync pipeline (manifest exchange + delta + transfer +
     # version-aware direction). Without it, auto-push-on-discovery
@@ -304,6 +304,7 @@ async def bootstrap(
         announced_layouts=announced_layouts,
     )
     receive_pushes_task = asyncio.create_task(receive_pushed_files_use_case.run_forever())
+    resources.push_async_callback(_cancel_worker, receive_pushes_task)
 
     # The receiving side of delete propagation (ADR-0028): the policy
     # that decides whether a peer's delete notification applies here.
@@ -347,7 +348,7 @@ async def bootstrap(
         announced_layouts=announced_layouts,
     )
     await manifest_exchange.start()
-    stop_stack.append(manifest_exchange.stop)
+    resources.push_async_callback(manifest_exchange.stop)
 
     # The file-sync pipeline (manifest exchange + delta + transfer +
     # version-aware direction). Without it, auto-push-on-discovery
@@ -401,7 +402,6 @@ async def bootstrap(
     # device) has acknowledged, once the youngest acknowledgement is
     # older than the retention window. The cancellation in the finally
     # below is the stop signal, like every background loop here.
-    tombstone_task: asyncio.Task[None] | None = None
     if config.storage.tombstone_reconcile_interval_s > 0:
         tombstone_reconciler = ReconcileTombstonesUseCase(
             metadata_repo,
@@ -413,6 +413,7 @@ async def bootstrap(
         tombstone_task = asyncio.create_task(
             tombstone_reconciler.run_forever(config.storage.tombstone_reconcile_interval_s)
         )
+        resources.push_async_callback(_cancel_worker, tombstone_task)
     else:
         logger.info(
             "tombstone_reconciliation_disabled",
@@ -438,7 +439,7 @@ async def bootstrap(
         monitoring = MonitorDirectoriesUseCase(WatchdogFileWatcher([sync_root]))
         monitoring.register_observer(auto_sync_observer)
         await monitoring.start()
-        stop_stack.append(monitoring.stop)
+        resources.push_async_callback(monitoring.stop)
     else:
         logger.info("filesystem_watch_disabled")
 
@@ -460,7 +461,8 @@ async def bootstrap(
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, lambda: asyncio.create_task(orchestrator.stop()))
+            loop.add_signal_handler(sig, orchestrator.request_stop)
+            resources.callback(loop.remove_signal_handler, sig)
         except NotImplementedError:
             logger.warning(
                 "signal_handler_unsupported",
@@ -469,23 +471,9 @@ async def bootstrap(
                 "relying on KeyboardInterrupt for graceful shutdown instead",
             )
 
-    # 5. Start the orchestrator and run until stopped.
-    try:
-        await orchestrator.start()
-        await orchestrator.wait_until_stopped()
-    finally:
-        # Unwind everything that started, newest first — including when
-        # a cancellation lands mid-startup (see the stop_stack comment
-        # at the top of the wiring section).
-        for stop in reversed(stop_stack):
-            with contextlib.suppress(Exception):
-                await stop()
-        for task in (drain_task, receive_pushes_task, tombstone_task):
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-        logger.info("application_shutdown_complete")
+    resources.push_async_callback(orchestrator.stop)
+    await orchestrator.start()
+    await orchestrator.wait_until_stopped()
 
 
 if __name__ == "__main__":

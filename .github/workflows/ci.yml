@@ -140,4 +140,53 @@ jobs:
       # bytes against the committed assets, so a change to the demo
       # script without a re-record fails CI instead of letting the page
       # quietly show output the script no longer produces.
-      - run: python scripts/render_demo_assets.py --check
+      - run: python scripts/render_demo_assets.py --check --output-dir build/demo-capture
+      - name: Retain the real recording for diagnosing drift
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fresh-demo-assets
+          path: build/demo-capture/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  container-smoke:
+    name: Build and start the Compose daemon
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image and start an isolated peer
+        run: |
+          docker compose build securesync-a
+          # The image runs as a non-root user. Match the host bind mount's
+          # owner to that account, not to an assumed numeric UID.
+          mkdir -p examples/data/peer-a
+          uid=$(docker compose run --rm --no-deps --entrypoint id securesync-a -u)
+          sudo chown "$uid" examples/data/peer-a
+          docker compose up -d --no-build securesync-a
+      - name: Verify daemon readiness and private state mount
+        run: |
+          docker compose exec -T securesync-a python - <<'PY'
+          import os
+          import socket
+          import time
+          from pathlib import Path
+
+          deadline = time.monotonic() + 45
+          while True:
+              try:
+                  with socket.create_connection(("127.0.0.1", 22003), timeout=1):
+                      break
+              except OSError:
+                  if time.monotonic() >= deadline:
+                      raise
+                  time.sleep(0.25)
+          state = Path("/home/securesync/state")
+          assert os.getuid() != 0
+          assert state.is_mount() and (state / "identity.public").is_file()
+          assert (state / "metadata.db").is_file()
+          PY
+          docker compose exec -T securesync-a securesync check-storage -c /home/securesync/config.yaml
+      - name: Show daemon diagnostics on failure
+        if: failure()
+        run: docker compose logs securesync-a

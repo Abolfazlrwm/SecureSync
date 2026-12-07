@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+
+import pytest
 
 from securesync.application.use_cases.calculate_chunk_hashes import CalculateChunkHashesUseCase
 from securesync.application.use_cases.chunk_file import ChunkFileUseCase
-from securesync.application.use_cases.sync_file import SyncFileUseCase
+from securesync.application.use_cases.sync_file import LocalVersionProvider, SyncFileUseCase
 from securesync.application.use_cases.transfer_chunks import UploadChunksUseCase
 from securesync.domain.chunk import (
     Chunk,
@@ -16,6 +19,8 @@ from securesync.domain.chunk import (
     ChunkMetadata,
     collection_fingerprint,
 )
+from securesync.domain.chunk_exceptions import ChunkSourceAccessError
+from securesync.domain.conflict import VersionVector
 from securesync.domain.manifest_exchange import PartialInventory
 from securesync.domain.networking import Peer, PeerAddress, PeerCapabilities, PeerIdentity
 from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
@@ -39,6 +44,7 @@ def _use_case(
     manifest_exchange: FakeManifestExchangeTransport,
     transport: FakeTransferTransport,
     chunk_repository: FakeChunkRepository,
+    local_version_provider: LocalVersionProvider | None = None,
 ) -> SyncFileUseCase:
     reader, hasher = StreamingChunkReader(), SHA256HashProvider()
     return SyncFileUseCase(
@@ -49,6 +55,7 @@ def _use_case(
         chunk_repository,
         LocalFileReconstructor(),
         hasher,
+        local_version_provider=local_version_provider,
     )
 
 
@@ -349,10 +356,10 @@ class TestLayoutAnnouncement:
 
         result = await use_case.push(_peer("dev-b"), sync_root, "f.txt", strategy, chunk_size=4)
 
-        # Every digest is held by the peer somewhere, and the peer said
-        # it can place held content: nothing crosses the wire.
-        assert result.transferred_count == 0
-        assert transport.sent == []
+        # Merely announcing a layout does not commit it. One frame starts
+        # reconstruction; the other position reuses held content.
+        assert result.transferred_count == 1
+        assert [(chunk.data, total) for _, chunk, _, total in transport.sent] == [(b"AAAA", 1)]
 
     async def test_unacknowledged_peer_gets_conservative_filtering(self, tmp_path: Path) -> None:
         """A pre-0034 peer cannot place held content: shifted chunks re-send."""
@@ -372,3 +379,106 @@ class TestLayoutAnnouncement:
         # the sender must not assume the peer can reposition them.
         assert result.transferred_count == 2
         assert len(transport.sent) == 2
+
+
+async def test_push_counts_positions_not_distinct_hashes(tmp_path: Path) -> None:
+    (tmp_path / "repeat.bin").write_bytes(b"abcdabcdabcd")
+    transport = FakeTransferTransport()
+    use_case = _use_case(FakeManifestExchangeTransport(), transport, FakeChunkRepository())
+    result = await use_case.push(
+        _peer("b"), tmp_path, "repeat.bin", FixedSizeChunkingStrategy(4), chunk_size=4
+    )
+    assert [(chunk.metadata.index, total) for _, chunk, _, total in transport.sent] == [
+        (0, 3),
+        (1, 3),
+        (2, 3),
+    ]
+    assert result.transferred_count == len(transport.sent)
+
+
+@pytest.mark.parametrize("previous", [None, b"old contents"])
+async def test_pull_committed_empty_file(tmp_path: Path, previous: bytes | None) -> None:
+    destination = tmp_path / "empty"
+    if previous is not None:
+        destination.write_bytes(previous)
+    exchange = FakeManifestExchangeTransport()
+    exchange.manifests[("b", "empty")] = ChunkCollection(Path("peer"), 4, 0, ())
+    use_case = _use_case(exchange, FakeTransferTransport(), FakeChunkRepository())
+    result = await use_case.pull(
+        _peer("b"), tmp_path, "empty", FixedSizeChunkingStrategy(4), chunk_size=4
+    )
+    assert result.transferred_count == 0
+    assert destination.read_bytes() == b""
+
+
+@pytest.mark.parametrize("interrupt", ["edit", "cancel", "disconnect"])
+async def test_pull_preserves_live_file_and_removes_scratch_on_interruption(
+    tmp_path: Path, interrupt: str
+) -> None:
+    destination = tmp_path / "report"
+    destination.write_bytes(b"old")
+    started, resume = asyncio.Event(), asyncio.Event()
+    data = b"new"
+    meta = ChunkMetadata("chunk", 0, len(data), 0, SHA256HashProvider().hash(data))
+
+    class PausingExchange(FakeManifestExchangeTransport):
+        async def request_chunks(self, peer, relative_path, chunk_hashes):
+            started.set()
+            await resume.wait()
+            if interrupt == "disconnect":
+                raise EOFError("peer disconnected")
+            yield Chunk(meta, data)
+
+    exchange = PausingExchange()
+    exchange.manifests[("b", "report")] = ChunkCollection(Path("remote"), 4, len(data), (meta,))
+    use_case = _use_case(exchange, FakeTransferTransport(), FakeChunkRepository())
+    task = asyncio.create_task(
+        use_case.pull(_peer("b"), tmp_path, "report", FixedSizeChunkingStrategy(4), chunk_size=4)
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    if interrupt == "edit":
+        destination.write_bytes(b"local user edit")
+        resume.set()
+        with pytest.raises(ChunkSourceAccessError, match="changed"):
+            await task
+        assert destination.read_bytes() == b"local user edit"
+    elif interrupt == "cancel":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert destination.read_bytes() == b"old"
+    else:
+        resume.set()
+        with pytest.raises(EOFError):
+            await task
+        assert destination.read_bytes() == b"old"
+    assert await asyncio.to_thread(lambda: list(tmp_path.iterdir())) == [destination]
+
+
+@pytest.mark.parametrize("peer_counter", ["a", "b"])
+async def test_automatic_sync_preserves_both_copies_on_uncertain_lineage(
+    tmp_path: Path, peer_counter: str
+) -> None:
+    # Same hashes at different positions. Neither equal nor concurrent
+    # counters can establish that either byte order is the later edit.
+    local = tmp_path / "report"
+    local.write_bytes(b"AAAABBBB")
+    remote = tmp_path / "other"
+    remote.write_bytes(b"BBBBAAAA")
+    exchange = FakeManifestExchangeTransport()
+    strategy = FixedSizeChunkingStrategy(4)
+    exchange.manifests[("b", "report")] = await CalculateChunkHashesUseCase(
+        StreamingChunkReader(), SHA256HashProvider()
+    ).build_manifest(remote, strategy, chunk_size=4)
+    exchange.versions[("b", "report")] = VersionVector({peer_counter: 1})
+
+    async def local_version(_path: str) -> VersionVector:
+        return VersionVector({"a": 1})
+
+    transport = FakeTransferTransport()
+    use_case = _use_case(exchange, transport, FakeChunkRepository(), local_version)
+    result = await use_case.sync(_peer("b"), tmp_path, "report", strategy, chunk_size=4)
+    assert result.direction == "conflict"
+    assert result.transferred_count == 0 and not transport.sent
+    assert local.read_bytes() == b"AAAABBBB"
+    assert remote.read_bytes() == b"BBBBAAAA"

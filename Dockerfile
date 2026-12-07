@@ -28,10 +28,12 @@ WORKDIR /home/securesync
 COPY --from=builder /wheels /wheels
 RUN pip install --no-cache-dir /wheels/*.whl && rm -rf /wheels
 
+RUN install -d -m 0700 -o securesync -g securesync /home/securesync/state /home/securesync/data
+
 USER securesync
 
-# Sync data directory and SQLite metadata store live under this volume.
-VOLUME ["/home/securesync/data"]
+# Keep shared data and private device state on separate volumes.
+VOLUME ["/home/securesync/data", "/home/securesync/state"]
 
 # Default handshake/transfer/manifest ports; every port is set in
 # config.yaml (network.port, network.transfer_port, network.manifest_port).

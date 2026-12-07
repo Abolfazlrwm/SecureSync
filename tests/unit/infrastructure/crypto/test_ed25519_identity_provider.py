@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 
+import pytest
+
+from securesync.domain.identity_exceptions import IdentityError
 from securesync.infrastructure.crypto.ed25519_identity_provider import Ed25519IdentityProvider
 
 
@@ -74,3 +79,30 @@ class TestSignAndVerify:
         signature = provider.sign(keypair_a.private_key, message)
 
         assert provider.verify(keypair_b.public_key, message, signature) is False
+
+
+@pytest.mark.parametrize("missing", ["identity.private", "identity.public"])
+def test_incomplete_pair_is_not_replaced(tmp_path: Path, missing: str) -> None:
+    provider = Ed25519IdentityProvider(tmp_path)
+    provider.load_or_create()
+    (tmp_path / missing).unlink()
+    remaining = next(tmp_path.iterdir())
+    original = remaining.read_bytes()
+    with pytest.raises(IdentityError, match="Incomplete"):
+        provider.load_or_create()
+    assert remaining.read_bytes() == original
+    assert not (tmp_path / missing).exists()
+
+
+def test_mismatched_identity_is_not_loaded(tmp_path: Path) -> None:
+    provider = Ed25519IdentityProvider(tmp_path)
+    provider.load_or_create()
+    (tmp_path / "identity.public").write_bytes(bytes(32))
+    with pytest.raises(IdentityError, match="do not match"):
+        provider.load_or_create()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits do not describe Windows ACLs")
+def test_private_key_is_owner_only(tmp_path: Path) -> None:
+    Ed25519IdentityProvider(tmp_path).load_or_create()
+    assert stat.S_IMODE((tmp_path / "identity.private").stat().st_mode) & 0o077 == 0

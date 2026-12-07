@@ -151,3 +151,15 @@ Every number is the median of 10 runs. Benchmarks run against generated
 data of representative sizes, and each infrastructure adapter is measured
 on its own, separate from the domain logic, so a number says something
 about that adapter rather than the whole pipeline.
+
+
+### Large-file pull verification
+
+A Windows loopback run transferred a deterministic 144 MiB file (144 chunks
+of 1 MiB) from a daemon to a one-shot pull client with compression disabled.
+It used 21 encrypted chunk-data pages; the largest encrypted frame was
+7,341,453 bytes. SHA-256 of the installed destination matched the source.
+These are file and frame sizes, not peak process memory or a WAN throughput
+benchmark. The receiver still needs disk space for reconstruction. The
+regression suite separately checks repeated chunks, both compression modes,
+a legacy single reply, and a disconnect after the first page followed by retry.

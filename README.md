@@ -189,6 +189,10 @@ After replacing a device or rotating keys, reset trust for it:
 securesync trust <peer-device-id>
 ```
 
+Large pulls use a single connection with bounded encrypted responses when both
+peers support paging. The receiver checks the completed file before replacing
+the destination; a broken connection leaves the previous copy in place.
+
 ## Verify local files without syncing
 
 Run `securesync verify --all -c ~/.securesync/config.yaml` to check every live

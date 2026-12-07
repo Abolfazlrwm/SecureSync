@@ -402,3 +402,30 @@ triggers the ordinary destination, version and tombstone checks and an atomic
 empty-image commit. It is not a content chunk in the stored manifest. An old
 peer that does not advertise the capability is not asked to truncate an existing
 file. A parked partial with no committed manifest is never a pullable empty file.
+
+
+### Paged chunk responses
+
+A pull sends `paged_chunks: true` in its authenticated `CHUNK_REQUEST`. A
+supporting server replies over the same TCP connection with one or more
+`CHUNK_DATA` packets. Each packet has its own authenticated frame counter,
+`chunk_page` (zero-based, consecutive), `more_chunks` (boolean), and a list
+of chunks in manifest order. Only the last page sets `more_chunks: false`.
+No matches produce one empty final page. Repeated content at different
+indices is retained. The requester verifies each frame's session and type;
+a closed connection is not an end-of-stream marker.
+
+Pages target **8 MiB of uncompressed encoded chunk entries** or at most
+128 entries. One supported chunk larger than the target travels alone.
+The server uses one manifest snapshot, reads only the next page's ranges
+and waits for socket backpressure before reading another. Compression is
+still negotiated per session and used adaptively per frame. File publication
+still requires verification of the reconstructed image; a partial stream is
+not a successfully pulled file. Retrying a pull is safe, but this is not a
+new pull-resume mechanism.
+
+An old requester receives one legacy response. A new requester accepts that
+format as the first and only response from an old server. To pull more chunk
+data than fits a single message, both peers must support paging. The handshake,
+frame ceiling, maximum supported individual chunk, and single-message limits
+on the manifest and request are unchanged.

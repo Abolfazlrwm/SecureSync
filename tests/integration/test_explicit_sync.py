@@ -443,3 +443,53 @@ async def test_repeat_shrink_empty_and_missing_roundtrip(tmp_path: Path, resume_
         assert (sync_a / "absent").read_bytes() == b"keep me"
     finally:
         await receiver.stop()
+
+
+async def test_interrupted_paged_pull_preserves_old_copy_and_retry_commits(tmp_path, monkeypatch):
+    from securesync.core.protocol import PacketType
+    from securesync.infrastructure.networking import tcp_manifest_exchange as adapter
+    from securesync.infrastructure.networking.secure_channel import SecureChannel
+
+    config_a, local = _write_config(tmp_path, device_id="client", base_port=19861)
+    config_b, remote = _write_config(tmp_path, device_id="server", base_port=19871)
+    before = b"keep my local file"
+    original = b"".join(bytes([i]) * _CHUNK_SIZE for i in range(6))
+    (local / "data").write_bytes(before)
+    (remote / "data").write_bytes(original)
+    collection = await CalculateChunkHashesUseCase(
+        StreamingChunkReader(), SHA256HashProvider()
+    ).build_manifest(
+        remote / "data", FixedSizeChunkingStrategy(_CHUNK_SIZE), chunk_size=_CHUNK_SIZE
+    )
+    FileChunkRepository(config_b.parent / "storage/chunks").save(collection)
+    # Force regular small pages; disconnect only after the first complete
+    # encrypted response, not at handshake or manifest lookup.
+    monkeypatch.setattr(adapter, "_PULL_PAGE_BYTES", 2 * _CHUNK_SIZE + 1024)
+    seal = SecureChannel.seal
+    interrupted = False
+
+    def disconnect_once(channel, session, kind, payload):
+        nonlocal interrupted
+        if kind is PacketType.CHUNK_DATA and payload.get("chunk_page") == 1 and not interrupted:
+            interrupted = True
+            raise ConnectionResetError("simulated disconnect after first page")
+        return seal(channel, session, kind, payload)
+
+    monkeypatch.setattr(SecureChannel, "seal", disconnect_once)
+    device = await _start_device(config_b, remote)
+    try:
+
+        async def pull():
+            return (
+                await sync_paths(str(config_a), ["data"], "127.0.0.1", 19871, direction="pull")
+            )[0]
+
+        failed = await pull()
+        assert interrupted and failed.error is not None
+        assert (local / "data").read_bytes() == before
+        assert await asyncio.to_thread(lambda: list(local.iterdir())) == [local / "data"]
+        retried = await pull()
+        assert retried.error is None and retried.transferred_count == 6
+        assert (local / "data").read_bytes() == original
+    finally:
+        await device.stop()

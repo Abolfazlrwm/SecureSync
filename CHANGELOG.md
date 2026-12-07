@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Large-file pulls
+
+- Pulls can receive multiple authenticated chunk-data pages over one connection.
+  Content larger than the single-message limit no longer needs a larger frame
+  limit. Page generation observes socket backpressure; interrupted pulls keep
+  the existing destination. Older peers retain the original single-reply format.
+
 ### Local integrity check
 
 - `securesync verify PATH...` compares files with their saved chunk layouts

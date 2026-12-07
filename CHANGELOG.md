@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Local integrity check
+
+- `securesync verify PATH...` compares files with their saved chunk layouts
+  without rehashing them into the cache or contacting peers. `--all` checks
+  the tracked live paths, `--json` emits a versioned report, and nonzero exit
+  codes distinguish findings from command/configuration errors.
+
 ### Transfer correctness
 
 - Automatic sync preserves both copies when causal versions conflict or equal

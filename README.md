@@ -189,6 +189,19 @@ After replacing a device or rotating keys, reset trust for it:
 securesync trust <peer-device-id>
 ```
 
+## Verify local files without syncing
+
+Run `securesync verify --all -c ~/.securesync/config.yaml` to check every live
+path recorded in the local metadata index. To check selected paths instead,
+use e.g. `securesync verify reports/quarterly.pdf notes.txt -c ~/.securesync/config.yaml`.
+Paths are relative to the shared directory, not the terminal's current directory.
+
+Verification streams the local bytes against the **recorded** chunk boundaries
+and SHA-256 digests, so changing the chunking configuration does not invalidate
+this check. It does not re-baseline files, connect to peers, or repair anything.
+Use `--json` for automation. [Verification results and exit codes](docs/troubleshooting.md#local-integrity-verification)
+explain the difference between a changed file and an inconclusive check.
+
 ## Configuration
 
 Configuration lives in a YAML file (default: `config.yaml`). The schema and

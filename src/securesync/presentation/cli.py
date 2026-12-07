@@ -7,6 +7,7 @@ Click-compatible).
 Usage:
     securesync config                    # Show current configuration
     securesync status [--files]          # This device's sync state
+    securesync verify FILES [--json]     # Compare local files with their recorded hashes
     securesync peers                     # List trusted peers
     securesync sync FILES --peer H:P     # Push files to a peer now
     securesync pull FILES --peer H:P     # Fetch files from a peer now
@@ -22,7 +23,7 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import structlog
 import typer
@@ -77,6 +78,72 @@ def check_storage(
         typer.echo(f"Storage check failed: {exc}", err=True)
         raise typer.Exit(1) from None
     typer.echo("Storage layout OK: private state and chunk cache are outside the shared tree.")
+
+
+@app.command()
+def verify(
+    paths: Annotated[
+        list[str] | None, typer.Argument(help="Paths relative to the sync root")
+    ] = None,
+    all_files: bool = typer.Option(False, "--all", help="Check every tracked non-deleted file"),
+    config_path: str = typer.Option("config.yaml", "--config", "-c", help="Path to config file"),
+    as_json: bool = typer.Option(False, "--json", help="Emit a versioned JSON report"),
+) -> None:
+    """Check local file integrity without changing files, baselines or peer state."""
+    from contextlib import closing
+    from dataclasses import asdict
+
+    from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
+    from securesync.infrastructure.chunking.verify_local_file import verify_local_file
+    from securesync.infrastructure.config.yaml_config_loader import YamlConfigLoader
+
+    try:
+        storage = YamlConfigLoader.load_for_sync(config_path).storage
+    except (OSError, ValueError, TypeError, RuntimeError):
+        typer.echo("Cannot verify: configuration is unreadable or invalid.", err=True)
+        raise typer.Exit(2) from None
+    if bool(paths) == all_files:
+        typer.echo("Specify paths or --all, not both.", err=True)
+        raise typer.Exit(2)
+    if all_files:
+        try:
+            with closing(_open_read_only(Path(storage.database_path))) as db:
+                paths = [
+                    row[0]
+                    for row in db.execute(
+                        "SELECT file_path FROM files WHERE is_deleted = 0 ORDER BY file_path"
+                    )
+                ]
+        except sqlite3.Error:
+            typer.echo(
+                "Cannot verify --all: tracked-file index is missing or unreadable.", err=True
+            )
+            raise typer.Exit(2) from None
+    assert paths is not None
+    root = Path(storage.sync_directory)
+    repository = FileChunkRepository(Path(storage.chunk_repository_path))
+    results = [verify_local_file(root, name, repository) for name in paths]
+    verified = sum(result.status == "verified" for result in results)
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "total": len(results),
+                    "verified": verified,
+                    "results": [asdict(result) for result in results],
+                },
+                ensure_ascii=False,
+            )
+        )
+    else:
+        for result in results:
+            chunk = f" (chunk {result.chunk_index})" if result.chunk_index is not None else ""
+            quoted = json.dumps(result.path, ensure_ascii=False)
+            typer.echo(f"{result.status}: {quoted} — {result.detail}{chunk}")
+        typer.echo(f"{verified}/{len(results)} verified")
+    if verified != len(results):
+        raise typer.Exit(1)
 
 
 @app.command()

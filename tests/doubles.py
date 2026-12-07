@@ -521,13 +521,14 @@ class FakeManifestExchangeTransport(ManifestExchangeTransport):
             acknowledged = True
         collection = self.manifests.get((peer.device_id, relative_path))
         partial = self.partials.get((peer.device_id, relative_path))
-        if collection is None and partial is None:
+        if collection is None and partial is None and not acknowledged:
             return None
         version = self.versions.get((peer.device_id, relative_path))
         # A partial without a committed manifest is the interrupted
         # first push: the peer has no manifest yet but holds parked
         # progress (ADR-0032). Synthesize the empty collection the real
         # transport serves in that case.
+        committed = collection is not None
         if collection is None:
             collection = ChunkCollection(
                 source_path=Path(relative_path), chunk_size=1, total_size=0, chunks=()
@@ -537,6 +538,10 @@ class FakeManifestExchangeTransport(ManifestExchangeTransport):
             version=version,
             partial=partial,
             layout_acknowledged=acknowledged,
+            committed=committed,
+            empty_push_accepted=bool(
+                acknowledged and announced_layout and not announced_layout.collection.chunks
+            ),
         )
 
     async def notify_delete(

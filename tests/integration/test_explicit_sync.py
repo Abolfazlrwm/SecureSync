@@ -391,3 +391,55 @@ class TestExplicitSync:
                 assert list(sync_b.rglob("*.part")) == []
             finally:
                 await device_b.stop()
+
+
+@pytest.mark.parametrize("resume_days", [0, 7])
+async def test_repeat_shrink_empty_and_missing_roundtrip(tmp_path: Path, resume_days: int) -> None:
+    """Check the bytes and recorded lineage, not merely the sender's exit code."""
+    config_a, sync_a = _write_config(tmp_path, device_id="writer", base_port=19831)
+    config_b, sync_b = _write_config(tmp_path, device_id="reader", base_port=19841)
+    cfg = yaml.safe_load(config_b.read_text())
+    cfg["storage"].update({"resume_retention_days": resume_days, "watch_enabled": False})
+    config_b.write_text(yaml.safe_dump(cfg))
+    receiver = await _start_device(config_b, sync_b)
+    try:
+        cache = FileChunkRepository(Path(cfg["storage"]["chunk_repository_path"]))
+        for name, body in (
+            ("new-empty", b""),
+            ("report", b"Z" * (_CHUNK_SIZE * 3)),
+            ("report", b"X" * _CHUNK_SIZE + b"Z" * _CHUNK_SIZE),
+            ("report", b"Z" * _CHUNK_SIZE + b"X" * _CHUNK_SIZE),
+            ("report", b"Z" * _CHUNK_SIZE),
+            ("report", b""),
+        ):
+            (sync_a / name).write_bytes(body)
+            result = await sync_paths(str(config_a), [name], "127.0.0.1", 19841, direction="push")
+            assert result[0].error is None
+            await _wait_for_file(sync_b / name, body)
+            expected = await CalculateChunkHashesUseCase(
+                StreamingChunkReader(), SHA256HashProvider()
+            ).build_manifest(
+                sync_a / name, FixedSizeChunkingStrategy(_CHUNK_SIZE), chunk_size=_CHUNK_SIZE
+            )
+            # Bytes are renamed first; wait for the *new* baseline, not a stale row.
+            for _ in range(100):
+                manifest = await asyncio.to_thread(cache.load, sync_b / name)
+                if manifest and collection_fingerprint(manifest) == collection_fingerprint(
+                    expected
+                ):
+                    break
+                await asyncio.sleep(_POLL_INTERVAL)
+            else:
+                pytest.fail("receiver did not record the committed layout")
+
+        (sync_a / "report").write_bytes(b"replace me")
+        (sync_a / "absent").write_bytes(b"keep me")
+        pulled, missing = await sync_paths(
+            str(config_a), ["report", "absent"], "127.0.0.1", 19841, direction="pull"
+        )
+        assert pulled.error is None and pulled.transferred_count == 0
+        assert (sync_a / "report").read_bytes() == b""
+        assert missing.error and "no committed manifest" in missing.error
+        assert (sync_a / "absent").read_bytes() == b"keep me"
+    finally:
+        await receiver.stop()

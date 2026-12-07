@@ -367,6 +367,15 @@ class ReceivePushedFilesUseCase:
                         relative_path=incoming.relative_path,
                         entries=layout.collection.chunk_count,
                     )
+            if incoming.chunk.metadata.size == 0 and not (
+                layout is not None
+                and not layout.collection.chunks
+                and layout.collection.total_size == 0
+                and incoming.total_chunks == 1
+                and incoming.chunk.metadata.index == 0
+                and incoming.chunk.metadata.offset == 0
+            ):
+                raise PushRejectedError("Empty-file frame requires its acknowledged empty layout")
             pending = self._begin_assembly(incoming, destination, resumable, layout=layout)
             self._pending[incoming.relative_path] = pending
 
@@ -420,12 +429,13 @@ class ReceivePushedFilesUseCase:
         Requires a manifest fingerprint *and* a push id (the receiver
         reasons about attempts, so one without the other is not enough
         to resume safely), and the receiver itself must have a
-        registry wired.
+        registry or layout support wired. An in-flight layout must be applied
+        even when persistence across restarts is disabled.
         """
         return (
             incoming.manifest_fingerprint is not None
             and incoming.push_id is not None
-            and self._registry is not None
+            and (self._registry is not None or self._announced_layouts is not None)
         )
 
     def _belongs_to(self, pending: _PendingFile, incoming: IncomingPush, resumable: bool) -> bool:
@@ -840,7 +850,7 @@ class ReceivePushedFilesUseCase:
         expired = [
             relative_path
             for relative_path, pending in self._pending.items()
-            if pending.fingerprint is None
+            if (pending.fingerprint is None or self._registry is None)
             and now - pending.last_activity > self._limits.partial_timeout_seconds
         ]
         for relative_path in expired:
@@ -869,7 +879,7 @@ class ReceivePushedFilesUseCase:
     def _abort_all_partials(self) -> None:
         """Discard legacy assemblies and park resumable ones (shutdown path)."""
         for relative_path, pending in self._pending.items():
-            if pending.fingerprint is None:
+            if pending.fingerprint is None or self._registry is None:
                 self._file_reconstructor.abort_partial(pending.partial)
                 logger.warning(
                     "partial_push_abandoned",

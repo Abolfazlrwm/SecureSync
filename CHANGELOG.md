@@ -5,6 +5,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Transfer correctness
+
+- Count uploaded positions, not distinct hashes. Repeated chunks, layout-only
+  reorders and truncations now drive the receiver with the correct frame count.
+- Support creating and truncating to an empty file via a negotiated empty-layout
+  push. Peers without that capability receive an explicit error, not a false
+  success. Disabling parked-transfer persistence does not disable layout checks.
+- Pull distinguishes a committed empty file from a missing/partial-only manifest.
+  Explicit pull reports missing files per item and records the version returned
+  with the verified manifest, even when no content chunks crossed the network.
+
 ### Storage and deployment hardening
 
 - `check-storage` validates sync/state separation without writing files or

@@ -384,3 +384,21 @@ rejected alternatives are in ADR-0034.
 - Exact fragment reassembly strategy for `CHUNK_DATA` on very large files.
 - Whether `PEER_LIST` gossip is in scope for the first transfer
   milestone or deferred to a later "mesh discovery" stage.
+
+
+### Empty files and repeated chunks
+
+The number of frames in a push attempt is the number of selected positions,
+not the number of distinct hashes: equal bytes at two offsets are two positions.
+A changed layout made entirely of held content still sends one real chunk to
+start verified reconstruction. Receivers without layout support cannot safely
+truncate a seeded copy; senders refuse that operation instead of reporting success.
+
+A committed zero-byte file has an empty manifest. When a receiver accepts that
+layout announcement it includes `empty_push: true` alongside `layout_ack` in
+the authenticated manifest response. The sender then sends one zero-byte frame
+(index and offset zero, SHA-256 of empty content, `total_chunks: 1`). The frame
+triggers the ordinary destination, version and tombstone checks and an atomic
+empty-image commit. It is not a content chunk in the stored manifest. An old
+peer that does not advertise the capability is not asked to truncate an existing
+file. A parked partial with no committed manifest is never a pullable empty file.

@@ -319,6 +319,9 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
         if self._compression_enabled:
             apply_announced_capabilities(response_session, response_packet.payload)
         layout_acknowledged = bool(response_packet.payload.get("layout_ack", False))
+        empty_push_accepted = (
+            layout_acknowledged and response_packet.payload.get("empty_push") is True
+        )
         if not response_packet.payload["found"]:
             # The peer has no committed manifest for this file — but it
             # may be mid-way through assembling one from an interrupted
@@ -331,13 +334,15 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             # zero. An empty collection carries no chunks, so its
             # nominal chunk_size (validated positive) is cosmetic.
             partial = self._partial_from_response(response_packet.payload)
-            if partial is not None:
+            if partial is not None or layout_acknowledged:
                 return ManifestWithVersion(
                     collection=ChunkCollection(
                         source_path=Path(relative_path), chunk_size=1, total_size=0, chunks=()
                     ),
                     version=None,
                     partial=partial,
+                    committed=False,
+                    empty_push_accepted=empty_push_accepted,
                     layout_acknowledged=layout_acknowledged,
                 )
             return None
@@ -350,6 +355,7 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
             collection=collection,
             version=version,
             partial=self._partial_from_response(response_packet.payload),
+            empty_push_accepted=empty_push_accepted,
             layout_acknowledged=layout_acknowledged,
         )
 
@@ -572,6 +578,8 @@ class TcpManifestExchangeTransport(ManifestExchangeTransport):
                 layout = self._validated_announcement(request_payload, relative_path)
                 if layout is not None and self._announced_layouts.record(relative_path, layout):
                     response["layout_ack"] = True
+                    if layout.collection.total_size == 0 and layout.collection.chunk_count == 0:
+                        response["empty_push"] = True
             except Exception as exc:  # noqa: BLE001 - peer-input guard
                 logger.warning(
                     "announced_layout_rejected",

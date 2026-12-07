@@ -731,7 +731,9 @@ class TestResumableTransfers:
         sync_root = tmp_path / "sync"
         sync_root.mkdir()
         partial = LocalFileReconstructor().begin_partial(sync_root / "parked.bin")
-        use_case, _ = _receiver(sync_root, FakeTransferTransport())
+        use_case, _ = _receiver(
+            sync_root, FakeTransferTransport(), partial_registry=self._registry(tmp_path)
+        )
         parked = _PendingFile(partial=partial, received_indices={0}, fingerprint=self._FP)
         parked.last_activity = time.monotonic() - 3600.0
         use_case._pending["parked.bin"] = parked

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from securesync.application.use_cases.calculate_chunk_hashes import CalculateChunkHashesUseCase
 from securesync.application.use_cases.chunk_file import ChunkFileUseCase
 from securesync.application.use_cases.sync_file import SyncFileUseCase
@@ -349,10 +351,10 @@ class TestLayoutAnnouncement:
 
         result = await use_case.push(_peer("dev-b"), sync_root, "f.txt", strategy, chunk_size=4)
 
-        # Every digest is held by the peer somewhere, and the peer said
-        # it can place held content: nothing crosses the wire.
-        assert result.transferred_count == 0
-        assert transport.sent == []
+        # Merely announcing a layout does not commit it. One frame starts
+        # reconstruction; the other position reuses held content.
+        assert result.transferred_count == 1
+        assert [(chunk.data, total) for _, chunk, _, total in transport.sent] == [(b"AAAA", 1)]
 
     async def test_unacknowledged_peer_gets_conservative_filtering(self, tmp_path: Path) -> None:
         """A pre-0034 peer cannot place held content: shifted chunks re-send."""
@@ -372,3 +374,33 @@ class TestLayoutAnnouncement:
         # the sender must not assume the peer can reposition them.
         assert result.transferred_count == 2
         assert len(transport.sent) == 2
+
+
+async def test_push_counts_positions_not_distinct_hashes(tmp_path: Path) -> None:
+    (tmp_path / "repeat.bin").write_bytes(b"abcdabcdabcd")
+    transport = FakeTransferTransport()
+    use_case = _use_case(FakeManifestExchangeTransport(), transport, FakeChunkRepository())
+    result = await use_case.push(
+        _peer("b"), tmp_path, "repeat.bin", FixedSizeChunkingStrategy(4), chunk_size=4
+    )
+    assert [(chunk.metadata.index, total) for _, chunk, _, total in transport.sent] == [
+        (0, 3),
+        (1, 3),
+        (2, 3),
+    ]
+    assert result.transferred_count == len(transport.sent)
+
+
+@pytest.mark.parametrize("previous", [None, b"old contents"])
+async def test_pull_committed_empty_file(tmp_path: Path, previous: bytes | None) -> None:
+    destination = tmp_path / "empty"
+    if previous is not None:
+        destination.write_bytes(previous)
+    exchange = FakeManifestExchangeTransport()
+    exchange.manifests[("b", "empty")] = ChunkCollection(Path("peer"), 4, 0, ())
+    use_case = _use_case(exchange, FakeTransferTransport(), FakeChunkRepository())
+    result = await use_case.pull(
+        _peer("b"), tmp_path, "empty", FixedSizeChunkingStrategy(4), chunk_size=4
+    )
+    assert result.transferred_count == 0
+    assert destination.read_bytes() == b""

@@ -33,7 +33,6 @@ from securesync.domain.chunk import ChunkCollection
 from securesync.domain.conflict import VersionVector
 from securesync.domain.manifest_exchange import PartialInventory
 from securesync.domain.sync_direction import SyncDirectionResolver
-from securesync.domain.transfer import TransferTransport
 from securesync.infrastructure.chunking import build_chunking_strategy
 from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
 from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
@@ -63,7 +62,7 @@ from securesync.infrastructure.networking.in_memory_conflict_repository import (
 from securesync.infrastructure.networking.in_memory_peer_repository import InMemoryPeerRepository
 from securesync.infrastructure.networking.mdns_discovery import MdnsDiscoveryService
 from securesync.infrastructure.networking.rate_limited_transport import (
-    RateLimitedTransferTransport,
+    configure_transfer,
 )
 from securesync.infrastructure.networking.session_store import PeerSession, SessionStore
 from securesync.infrastructure.networking.tcp_manifest_exchange import (
@@ -74,7 +73,6 @@ from securesync.infrastructure.networking.x25519_handshake import HandshakeServe
 from securesync.infrastructure.networking.x25519_session_coordinator import (
     X25519SessionCoordinator,
 )
-from securesync.shared.rate_limit import TokenBucketRateLimiter
 
 logger = structlog.get_logger()
 
@@ -212,27 +210,7 @@ async def _serve(
     await tcp_transport.start()
     resources.push_async_callback(tcp_transport.stop)
 
-    # ADR-0031: a configured bandwidth limit wraps the started TCP
-    # transport at the port seam — pushes and pulls are paced, the TCP
-    # adapter stays byte-plumbing. `bandwidth_limit_mib_s: 0` (the
-    # default) skips the wrapper entirely, so the hot path is untouched
-    # unless the user asked to be throttled.
-    transport: TransferTransport = tcp_transport
-    if config.network.bandwidth_limit_mib_s > 0:
-        rate = config.network.bandwidth_limit_mib_s * 1024 * 1024
-        # The burst is two chunk sizes, so a send after an idle period
-        # never waits for tokens it has already banked.
-        burst = 2 * config.storage.chunk_size
-        transport = RateLimitedTransferTransport(
-            tcp_transport,
-            TokenBucketRateLimiter(rate, burst),
-            TokenBucketRateLimiter(rate, burst),
-        )
-        logger.info(
-            "bandwidth_limit_enabled",
-            mib_per_second=config.network.bandwidth_limit_mib_s,
-            burst_bytes=burst,
-        )
+    transport, download_limiter = configure_transfer(tcp_transport, config)
     download_use_case = DownloadChunksUseCase(transport)
     upload_use_case = UploadChunksUseCase(transport)
 
@@ -376,6 +354,7 @@ async def _serve(
         file_reconstructor=LocalFileReconstructor(),
         hasher=SHA256HashProvider(),
         local_version_provider=_local_version,
+        download_limiter=download_limiter,
         direction_resolver=SyncDirectionResolver(),
         received_files=recently_received,
     )

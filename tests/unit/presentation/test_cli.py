@@ -768,3 +768,22 @@ class TestVerifyCommand:
         result = runner.invoke(app, ["verify", *arguments])
         assert result.exit_code == 2
         assert "Specify paths or --all" in result.output
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_check_config_is_strict_read_only_and_does_not_print_values(tmp_path: Path, valid: bool):
+    config = tmp_path / "settings.yaml"
+    storage = {
+        "sync_directory": str(tmp_path / "shared"),
+        "database_path": str(tmp_path / "state/db"),
+    }
+    network = {} if valid else {"compresion_enabled": "sensitive-test-value"}
+    config.write_text(yaml.safe_dump({"storage": storage, "network": network}))
+    result = runner.invoke(app, ["check-config", "--json", "-c", str(config)])
+    assert result.exit_code == (0 if valid else 2)
+    report = json.loads(result.stdout)
+    assert report["valid"] is valid and report["schema_version"] == 1
+    if not valid:
+        assert "network.compresion_enabled" in report["error"]
+    assert "sensitive-test-value" not in result.output
+    assert list(tmp_path.iterdir()) == [config]

@@ -133,7 +133,7 @@ network:
   # Bandwidth limit (ADR-0031): steady-state cap on chunk transfers, in
   # MiB per second (1024² bytes), applied to each direction
   # independently — a value of 2 means 2 MiB/s of upload AND 2 MiB/s of
-  # download. Pushes and pulls are paced; unsolicited pushes a peer
+  # download. Applies to daemon and one-shot sync/pull. Unsolicited pushes a peer
   # sends are paced by that peer's own limiter. Default 0: no limiter
   # is built at all, and the daemon syncs as fast as the wire allows.
   bandwidth_limit_mib_s: 0.0
@@ -141,9 +141,8 @@ network:
 log_level: "INFO"
 ```
 
-Unknown keys are ignored for now (there is no strict validation yet,
-see section 4), so a typo in a key fails silently by falling back to
-the default. That is a known gap, listed here on purpose.
+Unknown keys are rejected by `check-config`. Normal startup ignores unknown
+extension keys for compatibility, but rejects invalid values for known settings.
 
 ## Environment variable mapping (planned)
 
@@ -155,12 +154,32 @@ inside a key name without ambiguity).
 
 ## Validation
 
-Validation at load time is not implemented yet: the loader currently
-falls back to defaults for missing keys and trusts the types in the
-file. A schema validator (pydantic or hand-rolled) with key-specific
-error messages is a planned improvement; the loader will fail loudly
-on an unusable file (missing/invalid YAML) but not yet on a
-semantically wrong value.
+Run `securesync check-config -c config.yaml` before deployment. This checks
+known values, unknown keys, duplicate YAML settings, and sync/state separation.
+It never generates an identity, opens a listener, creates a database, or starts
+discovery. It does not probe host permissions or whether another process owns
+a port. Use `--json` for `{schema_version, valid, error}`; exit 0 means valid,
+exit 2 means invalid. The first error is reported without printing the value.
+
+Use real YAML booleans and numbers, not quoted strings. Ports must be distinct
+integers from 1 to 65535; zero is only a disable switch for settings whose
+schema says so (bandwidth, retention and reconciliation). Bandwidth must be
+finite and nonnegative, retention days and reconciliation seconds whole and
+nonnegative. Fixed chunks must fit the receiver's 64 MiB maximum. The CDC mean
+must be a power of two in the documented range. Existing configs with the
+wrong types should be corrected rather than relying on implicit truthiness or
+numeric conversion. YAML merge defaults may still be explicitly overridden.
+
+## Transfer policy details
+
+The limit is per process and per direction, measured in **uncompressed content
+bytes**, not total interface traffic. The daemon and the one-shot CLI both pace
+initiated pushes and pulls. Pulls reserve tokens before requesting a batch, not
+while holding an idle network connection. A hash request selects every matching
+position: repeated content is billed in full, requested once, and can arrive in
+a short burst after the reservation. Unlimited transfers retain the usual single
+request with paged replies. Control traffic, unsolicited inbound pushes and
+serving another device's pull are not independently shaped by this setting.
 
 ## Hot reload (planned)
 

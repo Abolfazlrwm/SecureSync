@@ -19,10 +19,8 @@ direction it means removes the ambiguity entirely.
 `sync` is the higher-level entry point: it consults
 :class:`~securesync.domain.sync_direction.SyncDirectionResolver` and
 then dispatches to `push` / `pull` / `noop` / `conflict` handling
-automatically — using the `VersionVector` the peer's manifest
-response now carries. Conflict falls back to
-:class:`~securesync.application.use_cases.conflict_resolution.LastWriterWinsStrategy`
-rather than crashing. See
+automatically using version vectors. An unresolved conflict preserves both copies
+unless the caller provides an explicit merge policy. See
 ``docs/adr/0024-version-aware-sync-direction.md``.
 """
 
@@ -41,7 +39,6 @@ import structlog
 from securesync.application.received_file_registry import RecentlyReceivedFiles
 from securesync.application.use_cases.calculate_chunk_hashes import CalculateChunkHashesUseCase
 from securesync.application.use_cases.chunk_file import ChunkFileUseCase
-from securesync.application.use_cases.conflict_resolution import LastWriterWinsStrategy
 from securesync.application.use_cases.transfer_chunks import UploadChunksUseCase
 from securesync.domain.chunk import Chunk, ChunkCollection, ChunkMetadata, collection_fingerprint
 from securesync.domain.chunk_exceptions import ChunkSourceAccessError, ChunkSourceNotFoundError
@@ -521,34 +518,10 @@ class SyncFileUseCase:
     ) -> SyncFileResult:
         """Decide direction, then push / pull / noop / conflict-handle accordingly.
 
-        Consults `SyncDirectionResolver` using the local
-        + peer `VersionVector` and the two manifests. On CONFLICT,
-        falls back to `LastWriterWinsStrategy` — choosing
-        "remote wins" pulls the peer's version; choosing "local
-        wins" no-ops. `merge_strategy` lets a caller inject a
-        different policy; default is `LastWriterWinsStrategy()`.
-
-        If ``merge_strategy`` is ``None`` a default
-        :class:`~securesync.application.use_cases.conflict_resolution.LastWriterWinsStrategy`
-        is used automatically (no None-check needed inside the method).
-
-        Args:
-            peer: The peer to sync with.
-            sync_root: This device's local sync directory.
-            relative_path: The file to sync, relative to `sync_root`.
-            strategy: Decides where each chunk boundary falls.
-            chunk_size: Recorded on manifests built during this sync.
-            merge_strategy: Optional pluggable conflict policy. If
-                ``None`` (default),
-                :class:`~securesync.application.use_cases.conflict_resolution.LastWriterWinsStrategy`
-                is used automatically.
-
-        Returns:
-            A `SyncFileResult` with `direction` populated (push/pull/noop).
+        Compare causal versions before transferring content. A conflict preserves
+        both copies unless the caller supplies an explicit merge strategy;
+        detection timestamps are not a reliable clock for edits on other devices.
         """
-        if merge_strategy is None:
-            merge_strategy = LastWriterWinsStrategy()
-
         source_path = sync_root / relative_path
         local_collection = await self._local_manifest_or_empty(source_path, strategy, chunk_size)
         local_version = (
@@ -571,7 +544,11 @@ class SyncFileUseCase:
                 )
             return SyncFileResult(transferred_count=0, direction=SyncDirection.NOOP.value)
 
-        if not source_path.exists() and peer_mv.collection.total_size == 0:
+        if (
+            local_version is None
+            and not source_path.exists()
+            and peer_mv.collection.total_size == 0
+        ):
             return await self.pull(peer, sync_root, relative_path, strategy, chunk_size=chunk_size)
 
         decision: SyncDirectionDecision = self._direction_resolver.resolve(
@@ -595,7 +572,16 @@ class SyncFileUseCase:
         if decision.direction is SyncDirection.NOOP:
             return SyncFileResult(transferred_count=0, direction=SyncDirection.NOOP.value)
 
-        # CONFLICT — defer to the merge strategy.
+        if merge_strategy is None:
+            logger.warning(
+                "file_conflict_preserved",
+                peer_id=peer.device_id,
+                relative_path=relative_path,
+                reason=decision.reason,
+            )
+            return SyncFileResult(transferred_count=0, direction=SyncDirection.CONFLICT.value)
+
+        # Only an explicit policy may choose a winner.
         from securesync.domain.conflict import ConflictMetadata, ConflictType
 
         local_conflict = ConflictMetadata(

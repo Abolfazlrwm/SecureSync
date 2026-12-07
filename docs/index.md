@@ -24,7 +24,7 @@ processes over real sockets — one driving the daemon's watcher, one
 driving peer discovery — on every push. That said, it is built for
 machines on the same network, or already connected by a VPN you run
 yourself. There is no NAT traversal and no relay yet, conflicts are
-resolved last-writer-wins rather than merged, and tombstones of
+preserved for manual resolution rather than merged, and tombstones of
 deleted files are pruned only after every holder has acknowledged the
 deletion and the retention window (30 days by default) has passed —
 a peer offline longer than that may resurface its stale copy. The

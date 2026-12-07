@@ -9,7 +9,7 @@ import pytest
 
 from securesync.application.use_cases.calculate_chunk_hashes import CalculateChunkHashesUseCase
 from securesync.application.use_cases.chunk_file import ChunkFileUseCase
-from securesync.application.use_cases.sync_file import SyncFileUseCase
+from securesync.application.use_cases.sync_file import LocalVersionProvider, SyncFileUseCase
 from securesync.application.use_cases.transfer_chunks import UploadChunksUseCase
 from securesync.domain.chunk import (
     Chunk,
@@ -20,6 +20,7 @@ from securesync.domain.chunk import (
     collection_fingerprint,
 )
 from securesync.domain.chunk_exceptions import ChunkSourceAccessError
+from securesync.domain.conflict import VersionVector
 from securesync.domain.manifest_exchange import PartialInventory
 from securesync.domain.networking import Peer, PeerAddress, PeerCapabilities, PeerIdentity
 from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
@@ -43,6 +44,7 @@ def _use_case(
     manifest_exchange: FakeManifestExchangeTransport,
     transport: FakeTransferTransport,
     chunk_repository: FakeChunkRepository,
+    local_version_provider: LocalVersionProvider | None = None,
 ) -> SyncFileUseCase:
     reader, hasher = StreamingChunkReader(), SHA256HashProvider()
     return SyncFileUseCase(
@@ -53,6 +55,7 @@ def _use_case(
         chunk_repository,
         LocalFileReconstructor(),
         hasher,
+        local_version_provider=local_version_provider,
     )
 
 
@@ -450,3 +453,32 @@ async def test_pull_preserves_live_file_and_removes_scratch_on_interruption(
             await task
         assert destination.read_bytes() == b"old"
     assert await asyncio.to_thread(lambda: list(tmp_path.iterdir())) == [destination]
+
+
+@pytest.mark.parametrize("peer_counter", ["a", "b"])
+async def test_automatic_sync_preserves_both_copies_on_uncertain_lineage(
+    tmp_path: Path, peer_counter: str
+) -> None:
+    # Same hashes at different positions. Neither equal nor concurrent
+    # counters can establish that either byte order is the later edit.
+    local = tmp_path / "report"
+    local.write_bytes(b"AAAABBBB")
+    remote = tmp_path / "other"
+    remote.write_bytes(b"BBBBAAAA")
+    exchange = FakeManifestExchangeTransport()
+    strategy = FixedSizeChunkingStrategy(4)
+    exchange.manifests[("b", "report")] = await CalculateChunkHashesUseCase(
+        StreamingChunkReader(), SHA256HashProvider()
+    ).build_manifest(remote, strategy, chunk_size=4)
+    exchange.versions[("b", "report")] = VersionVector({peer_counter: 1})
+
+    async def local_version(_path: str) -> VersionVector:
+        return VersionVector({"a": 1})
+
+    transport = FakeTransferTransport()
+    use_case = _use_case(exchange, transport, FakeChunkRepository(), local_version)
+    result = await use_case.sync(_peer("b"), tmp_path, "report", strategy, chunk_size=4)
+    assert result.direction == "conflict"
+    assert result.transferred_count == 0 and not transport.sent
+    assert local.read_bytes() == b"AAAABBBB"
+    assert remote.read_bytes() == b"BBBBAAAA"

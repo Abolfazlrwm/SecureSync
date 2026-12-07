@@ -90,7 +90,7 @@ flowchart LR
 - An X25519 handshake with transcript binding and per-direction session
   keys; peers pin each other's Ed25519 identity on first use
 - Version vectors for conflict detection, with pluggable merge strategies
-  (last-writer-wins today)
+  (automatic sync preserves both copies on conflict)
 - Deletion propagation: a file deleted on one device is removed from
   every online peer, and from peers that come online later; an edit
   newer than the delete always wins
@@ -249,8 +249,9 @@ next, and what is deliberately out of scope.
 - The handshake is a custom SIGMA-style protocol built on audited
   primitives from the `cryptography` library. The primitives are audited;
   the protocol composition is not.
-- Conflict handling is last-writer-wins. Concurrent edits to the same file
-  are detected, not merged.
+- Automatic sync leaves both copies untouched on a detected version conflict.
+  Inspect the `file_conflict_preserved` event and compare both copies before
+  explicitly pushing or pulling the version you want. There is no automatic text merge.
 
 ## FAQ
 

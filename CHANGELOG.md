@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Transfer correctness
 
+- Automatic sync preserves both copies when causal versions conflict or equal
+  versions disagree about byte layout. Look for `file_conflict_preserved` in
+  the daemon log. An explicit push/pull remains an operator-directed transfer.
+
 - Count uploaded positions, not distinct hashes. Repeated chunks, layout-only
   reorders and truncations now drive the receiver with the correct frame count.
 - Support creating and truncating to an empty file via a negotiated empty-layout

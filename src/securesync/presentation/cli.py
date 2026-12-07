@@ -65,6 +65,34 @@ def config(
     typer.echo(json.dumps(redacted, indent=2, default=str))
 
 
+@app.command("check-config")
+def check_config(
+    config_path: str = typer.Option("config.yaml", "--config", "-c", help="Path to config file"),
+    as_json: bool = typer.Option(False, "--json", help="Emit a machine-readable validation result"),
+) -> None:
+    """Validate settings, unknown keys and storage layout without starting services."""
+    from securesync.infrastructure.config.yaml_config_loader import (
+        ConfigurationError,
+        YamlConfigLoader,
+    )
+
+    error: str | None = None
+    try:
+        YamlConfigLoader.load_for_sync(config_path, strict=True)
+    except ConfigurationError as exc:
+        error = str(exc)
+    except (OSError, UnicodeError, RuntimeError, ValueError):
+        error = "Configuration or storage paths could not be read"
+    if as_json:
+        typer.echo(json.dumps({"schema_version": 1, "valid": error is None, "error": error}))
+    elif error is not None:
+        typer.echo(f"Configuration invalid: {error}", err=True)
+    else:
+        typer.echo("Configuration valid.")
+    if error is not None:
+        raise typer.Exit(2)
+
+
 @app.command("check-storage")
 def check_storage(
     config_path: str = typer.Option("config.yaml", "--config", "-c", help="Path to config file"),

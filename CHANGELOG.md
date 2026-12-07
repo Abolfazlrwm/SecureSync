@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Configuration preflight
+
+- `check-config [-c PATH] [--json]` catches mistyped keys, duplicate options,
+  invalid values, conflicting ports and unsafe storage layouts without creating
+  state. Daemon and explicit sync reject invalid known settings before startup.
+  CI checks both shipped example configurations.
+
 ### Large-file pulls
 
 - Pulls can receive multiple authenticated chunk-data pages over one connection.

@@ -162,7 +162,7 @@ securesync peers
 securesync status -c ~/.securesync/config.yaml
 
 # Confirm that the config, private state and chunk cache are outside the shared tree
-securesync check-storage -c ~/.securesync/config.yaml
+securesync check-config -c ~/.securesync/config.yaml
 
 # Start the sync daemon: discovers peers over mDNS, watches the sync
 # directory, and syncs files the moment they change or a peer appears

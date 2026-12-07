@@ -27,6 +27,10 @@ jobs:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
       - run: ruff check src tests
+      - name: Validate both shipped configurations without starting a daemon
+        run: |
+          securesync check-config -c examples/config/peer-a.yaml
+          securesync check-config -c examples/config/peer-b.yaml
 
   format:
     name: Format check (black)

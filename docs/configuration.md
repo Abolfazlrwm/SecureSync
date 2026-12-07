@@ -141,9 +141,8 @@ network:
 log_level: "INFO"
 ```
 
-Unknown keys are ignored for now (there is no strict validation yet,
-see section 4), so a typo in a key fails silently by falling back to
-the default. That is a known gap, listed here on purpose.
+Unknown keys are rejected by `check-config`. Normal startup ignores unknown
+extension keys for compatibility, but rejects invalid values for known settings.
 
 ## Environment variable mapping (planned)
 
@@ -155,12 +154,21 @@ inside a key name without ambiguity).
 
 ## Validation
 
-Validation at load time is not implemented yet: the loader currently
-falls back to defaults for missing keys and trusts the types in the
-file. A schema validator (pydantic or hand-rolled) with key-specific
-error messages is a planned improvement; the loader will fail loudly
-on an unusable file (missing/invalid YAML) but not yet on a
-semantically wrong value.
+Run `securesync check-config -c config.yaml` before deployment. This checks
+known values, unknown keys, duplicate YAML settings, and sync/state separation.
+It never generates an identity, opens a listener, creates a database, or starts
+discovery. It does not probe host permissions or whether another process owns
+a port. Use `--json` for `{schema_version, valid, error}`; exit 0 means valid,
+exit 2 means invalid. The first error is reported without printing the value.
+
+Use real YAML booleans and numbers, not quoted strings. Ports must be distinct
+integers from 1 to 65535; zero is only a disable switch for settings whose
+schema says so (bandwidth, retention and reconciliation). Bandwidth must be
+finite and nonnegative, retention days and reconciliation seconds whole and
+nonnegative. Fixed chunks must fit the receiver's 64 MiB maximum. The CDC mean
+must be a power of two in the documented range. Existing configs with the
+wrong types should be corrected rather than relying on implicit truthiness or
+numeric conversion. YAML merge defaults may still be explicitly overridden.
 
 ## Hot reload (planned)
 

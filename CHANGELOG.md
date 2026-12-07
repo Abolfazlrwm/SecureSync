@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Transfer policies
+
+- Manual push and pull honor compression opt-out and the same directional
+  bandwidth settings as the daemon. Limited pulls reserve missing content bytes
+  before opening their requests; repeated positions are counted without fetching
+  the same digest group twice. The burst for CDC handles its largest chunk.
+
 ### Configuration preflight
 
 - `check-config [-c PATH] [--json]` catches mistyped keys, duplicate options,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from securesync.domain.chunk import (
     ChunkMetadata,
     collection_fingerprint,
 )
+from securesync.domain.chunk_exceptions import ChunkSourceAccessError
 from securesync.domain.manifest_exchange import PartialInventory
 from securesync.domain.networking import Peer, PeerAddress, PeerCapabilities, PeerIdentity
 from securesync.infrastructure.chunking.local_file_reconstructor import LocalFileReconstructor
@@ -404,3 +406,47 @@ async def test_pull_committed_empty_file(tmp_path: Path, previous: bytes | None)
     )
     assert result.transferred_count == 0
     assert destination.read_bytes() == b""
+
+
+@pytest.mark.parametrize("interrupt", ["edit", "cancel", "disconnect"])
+async def test_pull_preserves_live_file_and_removes_scratch_on_interruption(
+    tmp_path: Path, interrupt: str
+) -> None:
+    destination = tmp_path / "report"
+    destination.write_bytes(b"old")
+    started, resume = asyncio.Event(), asyncio.Event()
+    data = b"new"
+    meta = ChunkMetadata("chunk", 0, len(data), 0, SHA256HashProvider().hash(data))
+
+    class PausingExchange(FakeManifestExchangeTransport):
+        async def request_chunks(self, peer, relative_path, chunk_hashes):
+            started.set()
+            await resume.wait()
+            if interrupt == "disconnect":
+                raise EOFError("peer disconnected")
+            yield Chunk(meta, data)
+
+    exchange = PausingExchange()
+    exchange.manifests[("b", "report")] = ChunkCollection(Path("remote"), 4, len(data), (meta,))
+    use_case = _use_case(exchange, FakeTransferTransport(), FakeChunkRepository())
+    task = asyncio.create_task(
+        use_case.pull(_peer("b"), tmp_path, "report", FixedSizeChunkingStrategy(4), chunk_size=4)
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    if interrupt == "edit":
+        destination.write_bytes(b"local user edit")
+        resume.set()
+        with pytest.raises(ChunkSourceAccessError, match="changed"):
+            await task
+        assert destination.read_bytes() == b"local user edit"
+    elif interrupt == "cancel":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert destination.read_bytes() == b"old"
+    else:
+        resume.set()
+        with pytest.raises(EOFError):
+            await task
+        assert destination.read_bytes() == b"old"
+    assert await asyncio.to_thread(lambda: list(tmp_path.iterdir())) == [destination]

@@ -30,7 +30,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
@@ -79,6 +80,26 @@ class SyncFileResult:
     direction: str | None = None
     remote_found: bool = True
     source_version: VersionVector | None = None
+
+
+def _file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
+    """Snapshot identity and change markers; absence is distinct from an empty file."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+async def _disk_step[T, **P](operation: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """Do not unlink a staged file while a cancelled task's worker is still using it."""
+    worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await worker
+        raise
 
 
 class SyncFileUseCase:
@@ -349,6 +370,7 @@ class SyncFileUseCase:
             if the peer doesn't have this file at all.
         """
         source_path = sync_root / relative_path
+        original = _file_stamp(source_path)
         current = await self._local_manifest_or_empty(source_path, strategy, chunk_size)
         peer_mv = await self._manifest_exchange.request_manifest(peer, relative_path)
         if peer_mv is None or not peer_mv.committed:
@@ -370,8 +392,10 @@ class SyncFileUseCase:
         # even though nothing crosses the wire.
         needs_relayout = (
             collection_fingerprint(current) != collection_fingerprint(peer_manifest)
-            or not source_path.is_file()
+            or original is None
         )
+        if _file_stamp(source_path) != original:
+            raise ChunkSourceAccessError(f"Local file changed during pull: {relative_path!r}")
         if download_plan.transfer_count == 0 and not needs_relayout:
             await asyncio.to_thread(self._chunk_repository.save, current)
             logger.info(
@@ -382,96 +406,87 @@ class SyncFileUseCase:
             )
             return SyncFileResult(transferred_count=0, source_version=peer_mv.version)
 
-        # Record BEFORE the first byte is written: the watcher can
-        # outrun the bookkeeping below, and its suppression must
-        # already be in place by the time the file changes on disk.
-        if self._received_files is not None:
-            self._received_files.record(relative_path)
-
-        # Assemble into temporary scratch files — never into the live
-        # file: an interrupted or failed pull must leave the old version
-        # intact, the same guarantee pushes already get from their
-        # receiver (ADR-0026). Arriving chunks go into an unseeded
-        # scratch; held content is placed straight from the read-only
-        # local file at its baseline offsets, because writing arrivals
-        # into a seeded scratch would destroy the baseline regions the
-        # placement pass reads.
-        scratch = await asyncio.to_thread(
-            self._file_reconstructor.begin_partial, source_path, seed=False
-        )
         local_offsets: dict[str, int] = {}
         for held in current.chunks:
             if held.chunk_hash is not None:
                 local_offsets.setdefault(held.chunk_hash.digest, held.offset)
         received: set[int] = set()
-        try:
-            if download_plan.transfer_count > 0:
-                hashes = [
-                    metadata.chunk_hash.digest
-                    for metadata in download_plan.chunks_to_transfer
-                    if metadata.chunk_hash is not None
-                ]
-                async for chunk in self._manifest_exchange.request_chunks(
-                    peer, relative_path, hashes
-                ):
-                    await asyncio.to_thread(
-                        self._file_reconstructor.write_chunk_at_offset, scratch, chunk
-                    )
-                    received.add(chunk.metadata.index)
+        with ExitStack() as cleanup:
+            scratch = self._file_reconstructor.begin_partial(source_path, seed=False)
+            cleanup.callback(self._file_reconstructor.abort_partial, scratch)
+            try:
+                if download_plan.transfer_count > 0:
+                    hashes = [
+                        metadata.chunk_hash.digest
+                        for metadata in download_plan.chunks_to_transfer
+                        if metadata.chunk_hash is not None
+                    ]
+                    async for chunk in self._manifest_exchange.request_chunks(
+                        peer, relative_path, hashes
+                    ):
+                        await _disk_step(
+                            self._file_reconstructor.write_chunk_at_offset, scratch, chunk
+                        )
+                        received.add(chunk.metadata.index)
 
-            # Place every chunk the plan reused: same digest, position
-            # the peer's layout assigns it, bytes from the local copy.
-            # A reused chunk whose bytes this device cannot produce
-            # means the local baseline didn't actually hold it — a
-            # plan/manifest mismatch — so the pull fails closed rather
-            # than committing a hole.
-            moves: list[ByteMove] = []
-            for entry in peer_manifest.chunks:
-                if entry.index in received:
+                # Place every chunk the plan reused: same digest, position
+                # the peer's layout assigns it, bytes from the local copy.
+                # A reused chunk whose bytes this device cannot produce
+                # means the local baseline didn't actually hold it — a
+                # plan/manifest mismatch — so the pull fails closed rather
+                # than committing a hole.
+                moves: list[ByteMove] = []
+                for entry in peer_manifest.chunks:
+                    if entry.index in received:
+                        moves.append(
+                            ByteMove(
+                                source_index=0,
+                                source_offset=entry.offset,
+                                destination_offset=entry.offset,
+                                size=entry.size,
+                            )
+                        )
+                        continue
+                    digest = entry.chunk_hash.digest if entry.chunk_hash is not None else None
+                    source_offset = local_offsets.get(digest) if digest is not None else None
+                    if source_offset is None:
+                        raise ChunkEngineError(
+                            f"pull plan reuses chunk {entry.index} of {relative_path!r} "
+                            "whose bytes are not held locally; refusing to assemble a hole"
+                        )
                     moves.append(
                         ByteMove(
-                            source_index=0,
-                            source_offset=entry.offset,
+                            source_index=1,
+                            source_offset=source_offset,
                             destination_offset=entry.offset,
                             size=entry.size,
                         )
                     )
-                    continue
-                digest = entry.chunk_hash.digest if entry.chunk_hash is not None else None
-                source_offset = local_offsets.get(digest) if digest is not None else None
-                if source_offset is None:
-                    raise ChunkEngineError(
-                        f"pull plan reuses chunk {entry.index} of {relative_path!r} "
-                        "whose bytes are not held locally; refusing to assemble a hole"
+
+                def prepare_image() -> Path:
+                    image = self._file_reconstructor.assemble_image(
+                        [scratch, source_path], moves, total_size=peer_manifest.total_size
                     )
-                moves.append(
-                    ByteMove(
-                        source_index=1,
-                        source_offset=source_offset,
-                        destination_offset=entry.offset,
-                        size=entry.size,
-                    )
+                    cleanup.callback(self._file_reconstructor.abort_partial, image)
+                    return image
+
+                image = await _disk_step(prepare_image)
+            except (ChunkEngineError, OSError) as exc:
+                raise ChunkSourceAccessError(
+                    f"failed to pull {relative_path!r} from {peer.device_id}: {exc}"
+                ) from exc
+            if not await _disk_step(self._verify_pulled_image, image, peer_manifest):
+                raise ChunkEngineError(
+                    f"pulled image for {relative_path!r} does not match the peer's "
+                    "declared digests; refusing to commit"
                 )
-            image = await asyncio.to_thread(
-                self._file_reconstructor.assemble_image,
-                [scratch, source_path],
-                moves,
-                total_size=peer_manifest.total_size,
-            )
-        except (ChunkEngineError, OSError) as exc:
-            self._file_reconstructor.abort_partial(scratch)
-            raise ChunkSourceAccessError(
-                f"failed to pull {relative_path!r} from {peer.device_id}: {exc}"
-            ) from exc
-        if not self._verify_pulled_image(image, peer_manifest):
-            self._file_reconstructor.abort_partial(image)
-            self._file_reconstructor.abort_partial(scratch)
-            raise ChunkEngineError(
-                f"pulled image for {relative_path!r} does not match the peer's "
-                "declared digests; refusing to commit"
-            )
-        await asyncio.to_thread(self._file_reconstructor.commit_partial, source_path, image)
-        self._file_reconstructor.abort_partial(scratch)
+            if _file_stamp(source_path) != original:
+                raise ChunkSourceAccessError(f"Local file changed during pull: {relative_path!r}")
+            # Suppress the event for our atomic rename, not unrelated user edits
+            # made while the download is in progress.
+            if self._received_files is not None:
+                self._received_files.record(relative_path)
+            self._file_reconstructor.commit_partial(source_path, image)
         transferred_count = len(received)
 
         final_manifest = await self._calculate_hashes_use_case.build_manifest(
@@ -662,21 +677,17 @@ class SyncFileUseCase:
         digest the peer declared. A pull that cannot prove itself
         refuses to commit instead of writing a subtly wrong file.
         """
-        for entry in peer_manifest.chunks:
-            declared = entry.chunk_hash
-            if declared is None:
-                return False
-            try:
-                with image.open("rb") as file:
-                    file.seek(entry.offset)
-                    data = file.read(entry.size)
-            except OSError:
-                return False
-            if len(data) != entry.size:
-                return False
-            if self._hasher.hash(data).digest != declared.digest:
-                return False
-        return True
+        try:
+            with image.open("rb") as stream:
+                for entry in peer_manifest.chunks:
+                    if entry.chunk_hash is None or stream.tell() != entry.offset:
+                        return False
+                    data = stream.read(entry.size)
+                    if len(data) != entry.size or self._hasher.hash(data) != entry.chunk_hash:
+                        return False
+                return stream.tell() == peer_manifest.total_size and not stream.read(1)
+        except OSError:
+            return False
 
     async def _filter_chunks_to_upload(
         self,

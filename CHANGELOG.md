@@ -12,6 +12,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Support creating and truncating to an empty file via a negotiated empty-layout
   push. Peers without that capability receive an explicit error, not a false
   success. Disabling parked-transfer persistence does not disable layout checks.
+- A pull checks whether its destination was edited or replaced while bytes were
+  in flight. On a detected change it preserves the local copy. Cancellation and
+  unexpected disconnection clean up staged images without deleting the live file.
 - Pull distinguishes a committed empty file from a missing/partial-only manifest.
   Explicit pull reports missing files per item and records the version returned
   with the verified manifest, even when no content chunks crossed the network.

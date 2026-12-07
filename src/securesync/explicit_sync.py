@@ -60,6 +60,7 @@ from securesync.infrastructure.metadata.sqlite_metadata_repository import Sqlite
 from securesync.infrastructure.networking.file_trusted_peer_repository import (
     FileTrustedPeerRepository,
 )
+from securesync.infrastructure.networking.rate_limited_transport import configure_transfer
 from securesync.infrastructure.networking.session_store import SessionStore
 from securesync.infrastructure.networking.tcp_manifest_exchange import (
     TcpManifestExchangeTransport,
@@ -169,9 +170,10 @@ async def sync_paths(
         cipher = AesGcmCipher()
         # Client-only transports: never started, so nothing listens and
         # nothing conflicts with a local daemon's own ports.
-        transport = TcpTransferTransport(
+        tcp_transport = TcpTransferTransport(
             device_id, "127.0.0.1", config.network.transfer_port, cipher, sessions
         )
+        transport, download_limiter = configure_transfer(tcp_transport, config)
         chunk_repository = FileChunkRepository(
             storage_dir=Path(config.storage.chunk_repository_path)
         )
@@ -184,6 +186,7 @@ async def sync_paths(
             chunk_repository,
             sync_root,
             metadata_lookup=metadata_repo,
+            compression_enabled=config.network.compression_enabled,
         )
 
         async def _local_version(relative_path: str) -> VersionVector | None:
@@ -201,6 +204,7 @@ async def sync_paths(
             file_reconstructor=LocalFileReconstructor(),
             hasher=SHA256HashProvider(),
             local_version_provider=_local_version,
+            download_limiter=download_limiter,
             direction_resolver=SyncDirectionResolver(),
         )
         strategy = build_chunking_strategy(

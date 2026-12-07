@@ -133,7 +133,7 @@ network:
   # Bandwidth limit (ADR-0031): steady-state cap on chunk transfers, in
   # MiB per second (1024² bytes), applied to each direction
   # independently — a value of 2 means 2 MiB/s of upload AND 2 MiB/s of
-  # download. Pushes and pulls are paced; unsolicited pushes a peer
+  # download. Applies to daemon and one-shot sync/pull. Unsolicited pushes a peer
   # sends are paced by that peer's own limiter. Default 0: no limiter
   # is built at all, and the daemon syncs as fast as the wire allows.
   bandwidth_limit_mib_s: 0.0
@@ -169,6 +169,17 @@ nonnegative. Fixed chunks must fit the receiver's 64 MiB maximum. The CDC mean
 must be a power of two in the documented range. Existing configs with the
 wrong types should be corrected rather than relying on implicit truthiness or
 numeric conversion. YAML merge defaults may still be explicitly overridden.
+
+## Transfer policy details
+
+The limit is per process and per direction, measured in **uncompressed content
+bytes**, not total interface traffic. The daemon and the one-shot CLI both pace
+initiated pushes and pulls. Pulls reserve tokens before requesting a batch, not
+while holding an idle network connection. A hash request selects every matching
+position: repeated content is billed in full, requested once, and can arrive in
+a short burst after the reservation. Unlimited transfers retain the usual single
+request with paged replies. Control traffic, unsolicited inbound pushes and
+serving another device's pull are not independently shaped by this setting.
 
 ## Hot reload (planned)
 

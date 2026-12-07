@@ -58,6 +58,7 @@ from securesync.domain.sync_direction import (
     SyncDirectionResolver,
 )
 from securesync.shared.exceptions import ChunkEngineError
+from securesync.shared.rate_limit import TokenBucketRateLimiter
 
 logger = structlog.get_logger(__name__)
 
@@ -114,6 +115,7 @@ class SyncFileUseCase:
         local_version_provider: LocalVersionProvider | None = None,
         direction_resolver: SyncDirectionResolver | None = None,
         received_files: RecentlyReceivedFiles | None = None,
+        download_limiter: TokenBucketRateLimiter | None = None,
     ) -> None:
         """Initialize the use case.
 
@@ -162,6 +164,7 @@ class SyncFileUseCase:
         self._local_version_provider = local_version_provider
         self._direction_resolver = direction_resolver or SyncDirectionResolver()
         self._received_files = received_files
+        self._download_limiter = download_limiter
         self._calculator = DeltaCalculator()
 
     async def push(
@@ -413,13 +416,8 @@ class SyncFileUseCase:
             cleanup.callback(self._file_reconstructor.abort_partial, scratch)
             try:
                 if download_plan.transfer_count > 0:
-                    hashes = [
-                        metadata.chunk_hash.digest
-                        for metadata in download_plan.chunks_to_transfer
-                        if metadata.chunk_hash is not None
-                    ]
-                    async for chunk in self._manifest_exchange.request_chunks(
-                        peer, relative_path, hashes
+                    async for chunk in self._request_download(
+                        peer, relative_path, download_plan.chunks_to_transfer
                     ):
                         await _disk_step(
                             self._file_reconstructor.write_chunk_at_offset, scratch, chunk
@@ -674,6 +672,37 @@ class SyncFileUseCase:
                 return stream.tell() == peer_manifest.total_size and not stream.read(1)
         except OSError:
             return False
+
+    async def _request_download(
+        self, peer: Peer, path: str, entries: tuple[ChunkMetadata, ...]
+    ) -> AsyncIterator[Chunk]:
+        # A request selects *all* occurrences of a digest. Charge the entire
+        # group once; splitting repeated hashes would download those bytes twice.
+        groups: dict[str, int] = {}
+        for entry in entries:
+            if entry.chunk_hash is not None:
+                digest = entry.chunk_hash.digest
+                groups[digest] = groups.get(digest, 0) + entry.size
+        limiter = self._download_limiter
+        if limiter is None:
+            async for chunk in self._manifest_exchange.request_chunks(peer, path, list(groups)):
+                yield chunk
+            return
+        batch: list[str] = []
+        size = 0
+        for digest, count in groups.items():
+            if batch and size + count > limiter.burst_bytes:
+                await limiter.reserve(size)
+                async for chunk in self._manifest_exchange.request_chunks(peer, path, batch):
+                    yield chunk
+                batch = []
+                size = 0
+            batch.append(digest)
+            size += count
+        if batch:
+            await limiter.reserve(size)
+            async for chunk in self._manifest_exchange.request_chunks(peer, path, batch):
+                yield chunk
 
     async def _filter_chunks_to_upload(
         self,

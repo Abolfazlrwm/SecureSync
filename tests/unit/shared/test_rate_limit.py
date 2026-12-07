@@ -121,3 +121,16 @@ async def test_a_request_larger_than_the_burst_is_refused() -> None:
 async def test_rate_is_reported() -> None:
     limiter = TokenBucketRateLimiter(512, 1024)
     assert limiter.rate == 512
+
+
+async def test_reserve_spans_multiple_bursts_without_real_sleep() -> None:
+    clock, waits = FakeClock(), []
+    limiter = _limiter(clock, rate=1000, burst=1000, waits=waits)
+    await limiter.reserve(2500)
+    assert waits == [1.0, 0.5]
+
+
+@pytest.mark.parametrize("rate", [float("nan"), float("inf")])
+def test_invalid_rate_cannot_create_a_bucket(rate) -> None:
+    with pytest.raises(ValueError):
+        TokenBucketRateLimiter(rate, 1024)

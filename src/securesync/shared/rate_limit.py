@@ -25,6 +25,7 @@ pacing mathematics is verified without any real waiting.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Awaitable, Callable
 
@@ -56,10 +57,10 @@ class TokenBucketRateLimiter:
         sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         """Initialize with the refill rate, the burst, and injectable time."""
-        if bytes_per_second <= 0:
+        if not math.isfinite(bytes_per_second) or bytes_per_second <= 0:
             raise ValueError("bytes_per_second must be positive; 0 means 'no limiter'")
-        if burst_bytes <= 0:
-            raise ValueError("burst_bytes must be positive")
+        if not math.isfinite(burst_bytes) or burst_bytes < 1:
+            raise ValueError("burst_bytes must be positive and hold at least one byte")
         self._rate = float(bytes_per_second)
         self._capacity = float(burst_bytes)
         self._clock = clock or time.monotonic
@@ -71,6 +72,20 @@ class TokenBucketRateLimiter:
     def rate(self) -> float:
         """The configured steady-state rate, bytes per second."""
         return self._rate
+
+    @property
+    def burst_bytes(self) -> int:
+        """Maximum whole bytes the bucket can bank."""
+        return int(self._capacity)
+
+    async def reserve(self, n_bytes: int) -> None:
+        """Reserve logical bytes for a request which may exceed a single burst."""
+        if n_bytes < 0:
+            raise ValueError("byte count must be nonnegative")
+        while n_bytes:
+            step = min(n_bytes, self.burst_bytes)
+            await self.acquire(step)
+            n_bytes -= step
 
     async def acquire(self, n_bytes: int) -> None:
         """Spend ``n_bytes`` tokens, waiting for the refill if short.
@@ -91,6 +106,8 @@ class TokenBucketRateLimiter:
                 only happen on a wiring mistake, and a wiring mistake
                 should fail loudly rather than deadlock a transfer.
         """
+        if n_bytes < 0:
+            raise ValueError("byte count must be nonnegative")
         if n_bytes > self._capacity:
             raise ValueError(
                 f"request of {n_bytes} bytes exceeds the burst capacity "

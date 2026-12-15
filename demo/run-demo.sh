@@ -36,12 +36,28 @@ step() { printf '\n== %s\n' "$1"; }
 
 check() {
     local label="$1"
-    local a b
+    local a b="" deadline
     a="$(sha256sum "$LAPTOP/sync/report.md" | awk '{print $1}')"
-    b="$(sha256sum "$NAS/sync/report.md" | awk '{print $1}')"
+    # The receiver may still be replacing the file when the sender exits.
+    # Wait for this revision, not just an earlier copy at the same path.
+    deadline=$((SECONDS + 5))
+    while :; do
+        if [[ -f "$NAS/sync/report.md" ]]; then
+            b="$(sha256sum "$NAS/sync/report.md" | awk '{print $1}')"
+            if [[ "$a" == "$b" ]]; then
+                break
+            fi
+        else
+            b=""
+        fi
+        if ((SECONDS >= deadline)); then
+            break
+        fi
+        sleep 0.1
+    done
     echo "laptop: $a"
-    echo "nas:    $b"
-    if [ "$a" = "$b" ]; then
+    echo "nas:    ${b:-missing report}"
+    if [[ -n "$b" && "$a" == "$b" ]]; then
         echo "$label: checksums match"
     else
         echo "$label: CHECKSUM MISMATCH" >&2

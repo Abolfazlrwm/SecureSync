@@ -1,28 +1,40 @@
 # A two-device demo
 
-Reading about a sync tool is not the same as watching one move a file.
-This page runs the whole thing: two devices, a real handshake, a 784 KB
-report crossing an encrypted connection, a one-line edit, a second push
-that moves exactly one chunk — and then both devices switch to
-content-defined chunking, and the same run shows what that buys: an
-edit at the very top of the file, the edit fixed boundaries punish,
-moves one chunk instead of all twelve. It is the script from
-[demo/run-demo.sh](https://github.com/Abolfazlrwm/SecureSync/blob/main/demo/run-demo.sh)
-in the repository, run for real and played back here.
+A laptop sends a 784,024-byte report to a NAS. The next two edits both
+change just one line. Why does one send **one chunk** and the other
+**fourteen**?
+
+## Four pushes, one report
+
+| Push and change | Chunks sent |
+| --- | ---: |
+| 1. First copy, fixed boundaries | **12** |
+| 2. Approve the last line | **1** |
+| 3. Switch to content-defined boundaries and edit the title | **14** |
+| 4. Edit the title again | **1** |
+
+The third push replaces the old layout. On the fourth, the receiver can
+reuse the chunks after the title. **Count is not byte size**: chunks can
+have different lengths. The two devices reported matching checksums
+after each push.
+
+- [Compare bytes for the same edit under both strategies](performance.md#content-defined-chunking-adr-0033).
+- [See what a retry sends after an interruption](performance.md#resumable-transfers-adr-0032). That is a separate experiment, not a fifth push.
+
+<details markdown="1">
+<summary>Show or hide the terminal recording (27 seconds, loops)</summary>
 
 ![Two-device demo: laptop pushes a report to a NAS, pushes a one-line
 edit that transfers a single chunk, switches both devices to
 content-defined chunking, and shows the recorded sync state](assets/demo-run.svg)
 
-The output above is from a real run — every line, including the
-checksums, is what the terminal printed. The animation smooths the
-pauses so it plays in under thirty seconds. If you want the raw
-session instead, grab
-[demo-session.cast](assets/demo-session.cast) and run
-`asciinema cat demo-session.cast`; it replays the same output without
-any rendering. Both assets are generated from a fresh demo run by
-[scripts/render_demo_assets.py](https://github.com/Abolfazlrwm/SecureSync/blob/main/scripts/render_demo_assets.py),
-so they can never drift from what the script actually does.
+</details>
+
+The [demo script](https://github.com/Abolfazlrwm/SecureSync/blob/main/demo/run-demo.sh)
+produced this output. The animation shortens pauses. For a text-only
+transcript, download the [raw session](assets/demo-session.cast) and run
+`asciinema cat demo-session.cast`. Both recordings come from
+[the same capture](https://github.com/Abolfazlrwm/SecureSync/blob/main/scripts/render_demo_assets.py).
 
 ## What happens, step by step
 
@@ -96,7 +108,8 @@ on first contact and read from the same store the daemon maintains.
 
 ## Run it yourself
 
-The script needs nothing but Python 3.12 and a `securesync` on PATH:
+Use Bash and Python 3.12 or later in an activated virtual environment.
+The demo script lives in the repository, not in the Python wheel:
 
 ```
 git clone https://github.com/Abolfazlrwm/SecureSync
@@ -105,9 +118,9 @@ pip install -e .
 bash demo/run-demo.sh
 ```
 
-or, without a checkout, install a wheel from the
-[releases page](https://github.com/Abolfazlrwm/SecureSync/releases)
-and run `bash demo/run-demo.sh` from anywhere. It finishes in well
+If you already installed a [release wheel](https://github.com/Abolfazlrwm/SecureSync/releases),
+use the matching source tag and skip `pip install -e .`. Run the script
+from the repository root with `securesync` on `PATH`. It finishes in well
 under a minute, prints matching checksums after every push, and removes
 both temporary devices on exit — no root, nothing persistent, and
 nothing leaves localhost. It also refuses to start if the demo ports

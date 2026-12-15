@@ -15,8 +15,9 @@ by a dropped connection resumes where it stopped instead of restarting.
 `securesync status` reports what the device knows: files, chunk
 baselines, tombstone acknowledgement ages, storage, and the network
 settings that shaped the last transfer. The
-[demo page](demo.md) shows a full two-device run before you install
-anything.
+[four-push demo](demo.md#four-pushes-one-report) shows which edits
+sent one chunk and when a full copy was needed. For an interrupted
+transfer, see [retry cost in bytes](performance.md#resumable-transfers-adr-0032).
 
 It is a beta. The core works and is tested hard: 970 tests, 94% line
 coverage, and end-to-end tests that sync real files between two

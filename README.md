@@ -27,6 +27,21 @@ into one — and the script behind it ships in
 [demo/run-demo.sh](demo/run-demo.sh) if you would rather run it
 yourself.
 
+## What happens when a transfer stops?
+
+A retry can reuse chunks the receiver has already stored. In the
+[48 MiB experiment](docs/performance.md#resumable-transfers-adr-0032), the retry sent:
+
+| Connection lost after | Without resume | With resume |
+| --- | ---: | ---: |
+| 25% | 48 MiB | 36 MiB |
+| 50% | 48 MiB | 24 MiB |
+| 75% | 48 MiB | 12 MiB |
+
+These are **file payloads on the retry**, not elapsed time or total network traffic.
+The fixture uses twelve 4 MiB chunks; different cut points and files change the result.
+[Read the experiment](benchmarks/bench_resume.py) or [watch the two-device recording](https://securesync-zeta.vercel.app/demo/).
+
 ## What is SecureSync?
 
 SecureSync keeps a folder in sync between two devices on the same network

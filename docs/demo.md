@@ -46,7 +46,7 @@ its three ports and waits.
 
 The laptop writes a report — 784,024 bytes, which is 12 chunks at the
 configured 64 KiB chunk size — and pushes it with
-`securesync sync report.md --peer 127.0.0.1:22010`. Every line of the
+`securesync sync sync/report.md --peer 127.0.0.1:22010`. Every line of the
 report carries twelve hex characters derived (deterministically) from
 its line number, so the bytes vary enough for content-defined chunking
 to cut where the content actually changes later in the run — and so
@@ -109,7 +109,12 @@ on first contact and read from the same store the daemon maintains.
 ## Run it yourself
 
 Use Bash and Python 3.12 or later in an activated virtual environment.
-The demo script lives in the repository, not in the Python wheel:
+The demo script and its checksum helper live together in the repository,
+not in the Python wheel. Keep both files in the `demo/` directory. After
+each push the helper waits up to five seconds for the receiver’s SHA-256
+to match the current report. A missing or older copy does not count as
+success. If it still differs at the deadline the demo stops and prints
+both checksums, or `missing report` if the file never appeared.
 
 ```
 git clone https://github.com/Abolfazlrwm/SecureSync

@@ -34,7 +34,6 @@ dependencies = [
     "watchdog>=4.0",        # Cross-platform filesystem event monitoring
     "cryptography>=42.0",   # X25519, AES-256-GCM, ChaCha20-Poly1305 (audited, industry standard)
     "msgpack>=1.0",         # Compact binary payload encoding for the wire protocol
-    "orjson>=3.10",         # Fast JSON for config/CLI-facing data, not the wire protocol
     "typer>=0.12",          # CLI framework (built on Click, type-hint driven)
     "pyyaml>=6.0",          # YAML configuration files
     "structlog>=24.1",      # Structured logging

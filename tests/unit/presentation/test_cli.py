@@ -654,6 +654,36 @@ class TestStatusCommand:
         # notes.txt has no manifest — say so instead of a silent zero.
         assert "notes.txt" in result.stdout and "no baseline manifest" in result.stdout
 
+    def test_unreadable_manifests_do_not_hide_valid_baselines(self, _fake_home: Path) -> None:
+        """status is a read-only report: a corrupt manifest is skipped, not fatal."""
+        self._write_config(_fake_home)
+        self._seed_store(_fake_home)
+
+        from securesync.domain.chunk import ChunkCollection, ChunkMetadata
+        from securesync.infrastructure.chunking.file_chunk_repository import (
+            FileChunkRepository,
+        )
+
+        chunk_dir = _fake_home / "storage" / "chunks"
+        FileChunkRepository(chunk_dir).save(
+            ChunkCollection(
+                source_path=(_fake_home / "sync" / "report.md").resolve(),
+                chunk_size=4,
+                total_size=4,
+                chunks=(ChunkMetadata(chunk_id="report-0", index=0, size=4, offset=0),),
+            )
+        )
+        (chunk_dir / "nan.json").write_bytes(
+            b'{"source_path": "x", "chunks": [], "total_size": NaN}'
+        )
+        (chunk_dir / "deep.json").write_bytes(b"[" * 100_000)
+        (chunk_dir / "list.json").write_bytes(b"[]")
+
+        result = runner.invoke(app, ["status", "-c", "config.yaml", "--files"])
+
+        assert result.exit_code == 0
+        assert "chunk baselines: 1 file(s), 1 chunks (from the chunk cache)" in result.stdout
+
     def test_without_files_flag_omits_the_per_file_table(self, _fake_home: Path) -> None:
         self._write_config(_fake_home)
         self._seed_store(_fake_home)

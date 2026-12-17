@@ -129,6 +129,10 @@ unchanged by this reconciliation.
   this brief and unrelated to it; changing it now, with no bug behind
   it, would be an unrequested behavior change to already-shipped code
   and was left alone.
+  *Update, December 2026:* the encoder is now the standard-library
+  `json` module because `orjson` had unpatched advisories (see the
+  changelog). It writes the same compact bytes, so this note still
+  describes the on-disk format.
 
 ## Rejected: implement the brief as written (`JsonManifestRepository` + 4 new use cases)
 

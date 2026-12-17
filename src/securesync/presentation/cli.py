@@ -491,15 +491,15 @@ def _manifest_baselines(chunk_dir: Path) -> dict[str, tuple[int, int]]:
     baselines: dict[str, tuple[int, int]] = {}
     if not chunk_dir.is_dir():
         return baselines
-    import orjson
+    from securesync.infrastructure.chunking.file_chunk_repository import decode_manifest
 
     for manifest_path in chunk_dir.glob("*.json"):
         try:
-            payload = orjson.loads(manifest_path.read_bytes())
+            payload = decode_manifest(manifest_path.read_bytes())
             source = str(payload["source_path"])
             chunks = payload["chunks"]
             baselines[source] = (len(chunks), int(payload.get("total_size", 0)))
-        except (OSError, orjson.JSONDecodeError, KeyError, TypeError, ValueError):
+        except (OSError, KeyError, TypeError, ValueError):
             continue
     return baselines
 

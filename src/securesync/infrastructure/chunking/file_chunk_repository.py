@@ -2,18 +2,18 @@
 
 The SQLite-backed metadata store can replace this behind the same
 port, so callers never need to change when that adapter is swapped
-in. Each file's manifest is stored as one JSON document, keyed by a
-hash of its resolved source path.
+in. Each file's manifest is stored as one compact JSON document, keyed
+by a hash of its resolved source path.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
-import orjson
 import structlog
 
 from securesync.domain.chunk import (
@@ -56,7 +56,9 @@ class FileChunkRepository(ChunkRepository):
         manifest_path = self._manifest_path(collection.source_path)
         try:
             atomic_write_bytes(
-                manifest_path, orjson.dumps(collection_to_dict(collection)), temp_suffix="manifest"
+                manifest_path,
+                encode_manifest(collection_to_dict(collection)),
+                temp_suffix="manifest",
             )
         except OSError as exc:
             raise ChunkEngineError(
@@ -77,11 +79,11 @@ class FileChunkRepository(ChunkRepository):
         """
         manifest_path = self._manifest_path(source_path)
         try:
-            payload = orjson.loads(manifest_path.read_bytes())
+            payload = decode_manifest(manifest_path.read_bytes())
             return collection_from_dict(payload)
         except FileNotFoundError:
             return None
-        except (OSError, orjson.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        except (OSError, KeyError, TypeError, ValueError) as exc:
             raise ChunkEngineError(
                 f"Failed to load chunk manifest for {source_path}: {exc}"
             ) from exc
@@ -114,6 +116,45 @@ class FileChunkRepository(ChunkRepository):
         """
         digest = hashlib.sha256(str(source_path.resolve()).encode("utf-8")).hexdigest()
         return self._storage_dir / f"{digest}.json"
+
+
+def encode_manifest(payload: dict[str, Any]) -> bytes:
+    """Encode a manifest dict as compact UTF-8 JSON.
+
+    The bytes match what releases that used ``orjson.dumps`` wrote: no
+    whitespace between tokens and non-ASCII text kept as UTF-8 instead
+    of ``\\u`` escapes. NaN and infinities are refused because they are
+    not JSON.
+    """
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+
+
+def decode_manifest(data: bytes) -> dict[str, Any]:
+    """Decode a manifest written by :func:`encode_manifest` or an earlier release.
+
+    The input must be UTF-8 without a byte-order mark and describe a
+    JSON object. The non-standard ``NaN``/``Infinity`` tokens are
+    refused, and nesting deeper than the interpreter's recursion limit
+    is reported as malformed input rather than a ``RecursionError``.
+
+    Raises:
+        ValueError: If ``data`` is not such a document. The
+            ``json.JSONDecodeError`` and ``UnicodeDecodeError`` raised
+            for malformed input are ``ValueError`` subclasses too.
+    """
+    try:
+        payload: object = json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
+    except RecursionError as exc:
+        raise ValueError("chunk manifest is nested too deeply") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"chunk manifest must be a JSON object, not {type(payload).__name__}")
+    return cast(dict[str, Any], payload)
+
+
+def _reject_constant(token: str) -> NoReturn:
+    raise ValueError(f"chunk manifest contains the non-JSON number {token}")
 
 
 def collection_to_dict(collection: ChunkCollection) -> dict[str, Any]:

@@ -3,14 +3,30 @@
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from securesync.domain.chunk import ChunkAlgorithm, ChunkCollection, ChunkHash, ChunkMetadata
-from securesync.infrastructure.chunking.file_chunk_repository import FileChunkRepository
+from securesync.infrastructure.chunking.file_chunk_repository import (
+    FileChunkRepository,
+    decode_manifest,
+)
 from securesync.shared.exceptions import ChunkEngineError
 from tests.platform import running_as_root
+
+# Written by the orjson-based releases for `_previous_release_collection()`:
+# compact separators and raw UTF-8 text. Existing caches hold manifests in
+# exactly this layout, so new writes must match it and reads must accept it.
+PREVIOUS_RELEASE_MANIFEST = (
+    '{"source_path":"گزارش ۱.bin","chunk_size":4,"total_size":6,"chunks":['
+    '{"chunk_id":"chunk-0","index":0,"size":4,"offset":0,'
+    '"chunk_hash":{"algorithm":"sha256","digest":"' + "ab" * 32 + '"},'
+    '"created_at":"2026-12-16T12:00:00+00:00"},'
+    '{"chunk_id":"chunk-1","index":1,"size":2,"offset":4,"chunk_hash":null,'
+    '"created_at":"2026-12-16T12:00:01.500000+00:00"}]}'
+).encode("utf-8")
 
 
 def _make_collection(source_path: Path, *, with_hashes: bool = True) -> ChunkCollection:
@@ -30,6 +46,31 @@ def _make_collection(source_path: Path, *, with_hashes: bool = True) -> ChunkCol
 
     chunks = (_metadata(0, 4, 0), _metadata(1, 4, 4), _metadata(2, 2, 8))
     return ChunkCollection(source_path=source_path, chunk_size=4, total_size=10, chunks=chunks)
+
+
+def _previous_release_collection() -> ChunkCollection:
+    return ChunkCollection(
+        source_path=Path("گزارش ۱.bin"),
+        chunk_size=4,
+        total_size=6,
+        chunks=(
+            ChunkMetadata(
+                chunk_id="chunk-0",
+                index=0,
+                size=4,
+                offset=0,
+                chunk_hash=ChunkHash(algorithm=ChunkAlgorithm.SHA256, digest="ab" * 32),
+                created_at=datetime(2026, 12, 16, 12, 0, tzinfo=UTC),
+            ),
+            ChunkMetadata(
+                chunk_id="chunk-1",
+                index=1,
+                size=2,
+                offset=4,
+                created_at=datetime(2026, 12, 16, 12, 0, 1, 500000, tzinfo=UTC),
+            ),
+        ),
+    )
 
 
 @pytest.fixture
@@ -181,3 +222,58 @@ class TestCorruptManifest:
 
         with pytest.raises(ChunkEngineError):
             repository.load(source)
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param(b'{"source_path": "file.bin", "total_size": NaN}', id="nan"),
+            pytest.param(b'{"source_path": "file.bin", "total_size": -Infinity}', id="infinity"),
+            pytest.param(b"\xef\xbb\xbf" + PREVIOUS_RELEASE_MANIFEST, id="byte-order-mark"),
+            pytest.param(b'{"source_path": "\xff"}', id="invalid-utf8"),
+            pytest.param(b"[]", id="top-level-array"),
+            pytest.param(b"[" * 100_000, id="deep-nesting"),
+        ],
+    )
+    def test_malformed_manifest_raises_chunk_engine_error(
+        self, repository: FileChunkRepository, tmp_path: Path, payload: bytes
+    ) -> None:
+        """Malformed input is a `ChunkEngineError`, never a raw decoder or recursion error."""
+        source = tmp_path / "file.bin"
+        repository.save(_make_collection(source))
+        repository._manifest_path(source).write_bytes(payload)
+
+        with pytest.raises(ChunkEngineError):
+            repository.load(source)
+
+
+class TestManifestFormat:
+    """The on-disk layout stays compatible with manifests already in users' caches."""
+
+    def test_save_writes_the_previous_release_byte_layout(
+        self, repository: FileChunkRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        collection = _previous_release_collection()
+
+        repository.save(collection)
+
+        assert repository._manifest_path(collection.source_path).read_bytes() == (
+            PREVIOUS_RELEASE_MANIFEST
+        )
+
+    def test_load_reads_a_manifest_from_the_previous_release(
+        self, repository: FileChunkRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        collection = _previous_release_collection()
+        manifest_path = repository._manifest_path(collection.source_path)
+        manifest_path.parent.mkdir(parents=True)
+        manifest_path.write_bytes(PREVIOUS_RELEASE_MANIFEST)
+
+        assert repository.load(collection.source_path) == collection
+
+    def test_decode_manifest_returns_the_json_object(self) -> None:
+        payload = decode_manifest(PREVIOUS_RELEASE_MANIFEST)
+
+        assert payload["source_path"] == "گزارش ۱.bin"
+        assert payload["chunks"][1]["chunk_hash"] is None

@@ -143,7 +143,7 @@ jobs:
       - run: python scripts/render_demo_assets.py --check --output-dir build/demo-capture
       - name: Retain the real recording for diagnosing drift
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fresh-demo-assets
           path: build/demo-capture/

@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Dependencies
+
+- Chunk manifests are encoded with the standard-library `json` module, and
+  `orjson` is no longer a dependency. Its latest release, 3.13.0, is affected
+  by PYSEC-2026-4403 through PYSEC-2026-4406, which have no fixed version yet.
+  The manifest bytes are unchanged, so existing chunk caches load as before.
+
 ### Large-file pulls
 
 - Pulls can receive multiple authenticated chunk-data pages over one connection.

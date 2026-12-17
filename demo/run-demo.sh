@@ -12,6 +12,9 @@
 
 set -euo pipefail
 
+# Keep the helper reachable after changing to either temporary device.
+DEMO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+
 if ! command -v securesync >/dev/null 2>&1; then
     echo "securesync is not on PATH. Install it first:" >&2
     echo "  pip install securesync-<version>-py3-none-any.whl   # from Releases" >&2
@@ -35,18 +38,7 @@ trap cleanup EXIT
 step() { printf '\n== %s\n' "$1"; }
 
 check() {
-    local label="$1"
-    local a b
-    a="$(sha256sum "$LAPTOP/sync/report.md" | awk '{print $1}')"
-    b="$(sha256sum "$NAS/sync/report.md" | awk '{print $1}')"
-    echo "laptop: $a"
-    echo "nas:    $b"
-    if [ "$a" = "$b" ]; then
-        echo "$label: checksums match"
-    else
-        echo "$label: CHECKSUM MISMATCH" >&2
-        exit 1
-    fi
+    python3 "$DEMO_DIR/verify_report.py" "$LAPTOP/sync/report.md" "$NAS/sync/report.md" "$1"
 }
 
 write_config() {
@@ -117,7 +109,7 @@ for i in range(1, 16001):
     ref = hashlib.sha256(str(i).encode()).hexdigest()[:12]
     lines.append(f"line {i:06d} ref {ref} quarterly margin xy\n")
 lines.append("STATUS: DRAFT\n")
-Path(sys.argv[1]).write_text("".join(lines))
+Path(sys.argv[1]).write_bytes("".join(lines).encode("utf-8"))
 print(f"size: {Path(sys.argv[1]).stat().st_size} bytes")
 EOF
 
@@ -127,7 +119,17 @@ securesync sync sync/report.md --peer 127.0.0.1:22010 2>/dev/null
 check "push 1"
 
 step "The report is approved on the laptop (last line: DRAFT -> APPROVED)"
-sed -i '$ s/DRAFT/APPROVED/' "$LAPTOP/sync/report.md"
+python3 - "$LAPTOP/sync/report.md" <<'EOF'
+import sys
+from pathlib import Path
+
+report = Path(sys.argv[1])
+body = report.read_bytes()
+suffix = b"STATUS: DRAFT\n"
+if not body.endswith(suffix):
+    raise SystemExit("unexpected report footer")
+report.write_bytes(body.removesuffix(suffix) + b"STATUS: APPROVED\n")
+EOF
 
 step "Pushing the edit — only the changed chunk crosses the network"
 securesync sync sync/report.md --peer 127.0.0.1:22010 2>/dev/null
@@ -171,7 +173,7 @@ from pathlib import Path
 p = Path(sys.argv[1])
 text = p.read_text()
 assert text.startswith("Q3 report\n"), "unexpected report header"
-p.write_text(text.replace("Q3 report\n", "Q4 report - finalized\n", 1))
+p.write_text(text.replace("Q3 report\n", "Q4 report - finalized\n", 1), newline="\n")
 print("'Q3 report' -> 'Q4 report - finalized'")
 EOF
 
@@ -186,7 +188,7 @@ import sys
 from pathlib import Path
 p = Path(sys.argv[1])
 text = p.read_text()
-p.write_text(text.replace("Q4 report - finalized\n", "Q4 report - FINAL, signed off\n", 1))
+p.write_text(text.replace("Q4 report - finalized\n", "Q4 report - FINAL, signed off\n", 1), newline="\n")
 print("'Q4 report - finalized' -> 'Q4 report - FINAL, signed off'")
 EOF
 

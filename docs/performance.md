@@ -1,9 +1,15 @@
 # Performance
 
 The benchmark scripts live in `benchmarks/` and run with `make benchmark`.
-Numbers below were recorded on a single-vCPU VM (Intel Xeon @ 2.80GHz,
-Python 3.12.3, Linux). They are machine-specific; treat them as
-indicative, not as promises.
+The original timing environment was a single-vCPU VM (Intel Xeon @ 2.80GHz,
+Python 3.12.3, Linux). Individual experiments below note other environments.
+Timings are indicative, not promises.
+
+## Which number answers my question?
+
+- **How many chunks changed?** See [four recorded pushes](demo.md#four-pushes-one-report) of a small report.
+- **How many bytes does an edit resend?** Compare [the same edit on an 8 MiB file](#content-defined-chunking-adr-0033). Both the strategy and the target chunk size differ between rows.
+- **What does a retry cost?** The [48 MiB interruption test](#resumable-transfers-adr-0032) counts the payload sent **on the retry**, not the initial attempt or elapsed time.
 
 ## What the design optimizes for
 
@@ -147,10 +153,10 @@ what streamed I/O should do.
 
 ## Methodology
 
-Every number is the median of 10 runs. Benchmarks run against generated
-data of representative sizes, and each infrastructure adapter is measured
-on its own, separate from the domain logic, so a number says something
-about that adapter rather than the whole pipeline.
+Read the method next to each result. A median describes repeated timing
+measurements; deterministic chunk and payload counts describe one input
+and one set of boundaries. An isolated adapter timing does not predict
+end-to-end transfer time.
 
 
 ### Large-file pull verification

@@ -493,3 +493,51 @@ async def test_interrupted_paged_pull_preserves_old_copy_and_retry_commits(tmp_p
         assert (local / "data").read_bytes() == original
     finally:
         await device.stop()
+
+
+async def test_explicit_sync_honors_bandwidth_and_compression(tmp_path, monkeypatch):
+    from securesync.core.protocol import PacketType
+    from securesync.infrastructure.networking.secure_channel import SecureChannel
+    from securesync.shared.rate_limit import TokenBucketRateLimiter
+
+    client, shared = _write_config(tmp_path, device_id="client", base_port=19881)
+    server, remote = _write_config(tmp_path, device_id="server", base_port=19891)
+    cfg = yaml.safe_load(client.read_text())
+    cfg["network"].update({"bandwidth_limit_mib_s": 1, "compression_enabled": False})
+    client.write_text(yaml.safe_dump(cfg))
+    # Three identical positions are one requested digest. The pull must reserve
+    # all three positions once, without requesting that digest twice.
+    body = b"x" * (3 * _CHUNK_SIZE)
+    (shared / "policy").write_bytes(body)
+    charges = []
+    original_acquire = TokenBucketRateLimiter.acquire
+
+    async def acquire(bucket, count):
+        charges.append(count)
+        await original_acquire(bucket, count)
+
+    sealed = SecureChannel.seal
+    negotiated = []
+
+    def watch(channel, session, packet_type, payload):
+        if packet_type is PacketType.CHUNK_DATA:
+            negotiated.append(session.peer_compression)
+        return sealed(channel, session, packet_type, payload)
+
+    monkeypatch.setattr(TokenBucketRateLimiter, "acquire", acquire)
+    monkeypatch.setattr(SecureChannel, "seal", watch)
+    device = await _start_device(server, remote)
+    try:
+        sent = await sync_paths(str(client), ["policy"], "127.0.0.1", 19891, direction="push")
+        assert sent[0].error is None and charges == [_CHUNK_SIZE] * 3
+        await _wait_for_file(remote / "policy", body)
+        await _wait_for_baseline(server.parent / "storage", remote / "policy")
+        (shared / "policy").unlink()
+        charges.clear()
+        received = await sync_paths(str(client), ["policy"], "127.0.0.1", 19891, direction="pull")
+        assert received[0].error is None and received[0].transferred_count == 3
+        assert sum(charges) == len(body) and len(charges) == 2
+        assert (shared / "policy").read_bytes() == body
+        assert negotiated and not any(negotiated)
+    finally:
+        await device.stop()

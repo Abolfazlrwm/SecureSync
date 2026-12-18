@@ -32,6 +32,7 @@ from collections.abc import AsyncIterator
 import structlog
 
 from securesync.domain.chunk import Chunk
+from securesync.domain.config import Configuration
 from securesync.domain.conflict import VersionVector
 from securesync.domain.networking import Peer
 from securesync.domain.transfer import IncomingPush, TransferTransport
@@ -102,3 +103,27 @@ class RateLimitedTransferTransport(TransferTransport):
     async def stop(self) -> None:
         """See the concrete transport's ``stop``."""
         await self._inner.stop()  # type: ignore[attr-defined]
+
+
+def configure_transfer(
+    inner: TransferTransport, config: Configuration
+) -> tuple[TransferTransport, TokenBucketRateLimiter | None]:
+    """Build process-local upload/download buckets for daemon or one-shot sync."""
+    limit = config.network.bandwidth_limit_mib_s
+    if limit == 0:
+        return inner, None
+    rate = limit * 1024 * 1024
+    storage = config.storage
+    # A CDC chunk may be four times its target mean. The fixed-size
+    # setting has no bearing on that maximum.
+    burst = (
+        4 * storage.cdc_avg_chunk_size
+        if storage.chunking_strategy == "content-defined"
+        else 2 * storage.chunk_size
+    )
+    download = TokenBucketRateLimiter(rate, burst)
+    logger.info("bandwidth_limit_enabled", mib_per_second=limit, burst_bytes=burst)
+    return (
+        RateLimitedTransferTransport(inner, TokenBucketRateLimiter(rate, burst), download),
+        download,
+    )

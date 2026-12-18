@@ -191,3 +191,53 @@ def test_runtime_rejects_a_config_inside_the_shared_tree(tmp_path):
     )
     with pytest.raises(ValueError, match="configuration file"):
         YamlConfigLoader.load_for_sync(str(config))
+
+
+@pytest.mark.parametrize(
+    "section,key,value",
+    [
+        ("storage", "watch_enabled", "false"),
+        ("network", "compression_enabled", "false"),
+        ("network", "discovery_enabled", 1),
+        ("network", "port", True),
+        ("network", "transfer_port", 65536),
+        ("network", "manifest_port", -1),
+        ("network", "bandwidth_limit_mib_s", float("nan")),
+        ("network", "bandwidth_limit_mib_s", float("inf")),
+        ("network", "bandwidth_limit_mib_s", -2),
+        ("storage", "resume_retention_days", 1.5),
+        ("storage", "tombstone_retention_days", -1),
+        ("storage", "chunk_size", 0),
+        ("storage", "cdc_avg_chunk_size", 100000),
+        ("storage", "chunking_strategy", "unknown"),
+    ],
+)
+def test_invalid_runtime_setting_names_its_field(tmp_path, section, key, value):
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({section: {key: value}}))
+    with pytest.raises(ValueError, match=rf"{section}\.{key}"):
+        YamlConfigLoader.load(str(path))
+
+
+def test_listener_ports_must_be_distinct_including_defaults(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("network: {port: 8082}")
+    with pytest.raises(ValueError, match="distinct"):
+        YamlConfigLoader.load(str(path))
+
+
+def test_strict_keys_are_opt_in_for_backwards_compatibility(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("network: {manfest_port: 9000}")
+    assert YamlConfigLoader.load(str(path)).network.manifest_port == 8083
+    with pytest.raises(ValueError, match="network.manfest_port"):
+        YamlConfigLoader.load(str(path), strict=True)
+
+
+def test_duplicate_keys_are_rejected_but_yaml_merge_override_is_valid(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("network:\n  port: 8080\n  port: 9000\n")
+    with pytest.raises(ValueError, match="Duplicate YAML key on line 3"):
+        YamlConfigLoader.load(str(path))
+    path.write_text("network: {<<: &defaults {port: 8090}, port: 9000}")
+    assert YamlConfigLoader.load(str(path), strict=True).network.port == 9000
